@@ -310,21 +310,20 @@ pub fn pulse_update(stored_input_b: bool, new_input_b: bool, powered: bool) -> P
     }
 }
 
-/// The outcome of one tick of a pending pulse clear.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PulseTick {
-    /// The clear is still pending, with this many ticks left.
-    Waiting(u8),
-    /// The output clears now.
-    Cleared,
-}
+/// The block-tick delay a pulse gate schedules. Upstream clears
+/// `PULSE_DURATION` ticks after the edge, but its armed write happens in the
+/// neighbour callback while this port's happens at the level tick post, one
+/// phase later: scheduling one tick later keeps the powered window the two
+/// ticks `PULSE_DURATION` means.
+pub const PULSE_CLEAR_DELAY: i32 = PULSE_DURATION as i32 + 1;
 
-/// Advance a pending clear: `PULSE_DURATION` ticks after arming, it clears.
-pub fn pulse_tick(remaining: u8) -> PulseTick {
-    match remaining {
-        0 | 1 => PulseTick::Cleared,
-        left => PulseTick::Waiting(left - 1),
-    }
+/// The scheduled-tick delay a pulse gate's neighbour change asks for
+/// (`PulseGateBlock.neighborChanged`'s `level.scheduleTick(pos, this,
+/// PULSE_DURATION)`, staged as [`PULSE_CLEAR_DELAY`]): only a rising edge on B
+/// schedules the clear. A steady or falling input schedules nothing, so a
+/// stale tick can never cut a later pulse short.
+pub fn pulse_clear_delay(stored_input_b: bool, world_input_b: bool) -> Option<i32> {
+    (!stored_input_b && world_input_b).then_some(PULSE_CLEAR_DELAY)
 }
 
 /// The output rotation index for an already-known attachment and output face
@@ -1650,15 +1649,14 @@ mod tests {
     }
 
     #[test]
-    fn a_pulse_clears_two_ticks_after_it_arms() {
-        // Armed at tick 0 with PULSE_DURATION: tick 1 waits, tick 2 clears.
-        let PulseTick::Waiting(left) = pulse_tick(PULSE_DURATION) else {
-            panic!("the first tick after arming must not clear");
-        };
-        assert_eq!(left, 1);
-        assert_eq!(pulse_tick(left), PulseTick::Cleared);
-        // A stale or already-expired value still clears.
-        assert_eq!(pulse_tick(0), PulseTick::Cleared);
+    fn only_a_rising_edge_schedules_the_pulse_clear() {
+        // The clear is a block tick saved with the chunk now; scheduling it on
+        // anything but a rising edge would let a stale tick cut the next pulse.
+        assert_eq!(PULSE_CLEAR_DELAY, 3);
+        assert_eq!(pulse_clear_delay(false, true), Some(PULSE_CLEAR_DELAY));
+        assert_eq!(pulse_clear_delay(true, true), None);
+        assert_eq!(pulse_clear_delay(true, false), None);
+        assert_eq!(pulse_clear_delay(false, false), None);
     }
 
     #[test]

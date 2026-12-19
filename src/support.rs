@@ -10,7 +10,8 @@
 //! `native_set_block`); every one of those calls is now a documented SDK host or level call. The
 //! behaviour is the same one-tick staged model: a plate's inputs are recomputed and written at
 //! `level_tick_post`, the wire/cable/post solves run there as a worklist, and the pulse gate's
-//! clear counts down in memory.
+//! clear is a scheduled block tick, so a clear pending at chunk unload is saved with the chunk
+//! and runs on the next load.
 //!
 //! Two things moved because the SDK cannot express them the old way, and both are recorded in
 //! `notes.md`:
@@ -28,20 +29,20 @@ use std::sync::{Mutex, MutexGuard, OnceLock};
 use mod_api::{
     self, BlockClick, BlockEntityEvent, BlockEntityOnLoadEvent, BlockEntityPart,
     BlockEntityTypeKey, BlockEntityUpdateTagEvent, BlockFace, BlockPart, BlockSignalEvent,
-    BlockState, BlockUpdateFlags, Compound, Direction, HostSide, InteractionResult,
+    BlockState, BlockUpdateFlags, Compound, Direction, Flow, HostSide, InteractionResult,
     IsSignalSourceEvent, ItemStack, LevelDimension, LevelHost, LevelRef, LevelTicksHost,
-    LootDropsEvent, NeighborChangedEvent, NeighbourUpdate, Registrar, ServerHost,
-    StateForPlacementEvent, SupportType, Tag, UseItemOnEvent,
+    LevelWriteHost, LootDropsEvent, NeighborChangedEvent, NeighbourUpdate, Registrar, ServerHost,
+    StateForPlacementEvent, SupportType, Tag, TickBlockEvent, UseItemOnEvent,
 };
 
 use crate::runtime::{
     Attached, BitwiseGate, CHANNELS, CableColor, CablePower, Channel, ChannelPower, Dir, Gate,
-    POST_LINK_RANGE, PostKind, PostLinks, PulseTick, Side, SpoolClick, bitwise_output,
-    cable_channel_power, cable_power, connects, foreign_signal, in_chunk, input_direction,
-    latch_powered, output_direction, perpendicular, placement, placement_attached, plate_seed,
-    post_power, post_signal, pulse_tick, pulse_update, relay_seed, relay_signal, retained,
-    rod_rotation, same_wire_block, shares_attachment, source_power, spool_click, vanilla_source,
-    wire_power, wire_signal,
+    POST_LINK_RANGE, PostKind, PostLinks, Side, SpoolClick, bitwise_output, cable_channel_power,
+    cable_power, connects, foreign_signal, in_chunk, input_direction, latch_powered,
+    output_direction, perpendicular, placement, placement_attached, plate_seed, post_power,
+    post_signal, pulse_clear_delay, pulse_update, relay_seed, relay_signal, retained, rod_rotation,
+    same_wire_block, shares_attachment, source_power, spool_click, vanilla_source, wire_power,
+    wire_signal,
 };
 
 /// Entries one tick may apply; a safety budget against runaway feedback.
@@ -98,8 +99,6 @@ struct State {
     /// as `block_changed`; that is a state refinement, not a placement, so it
     /// must not seed another evaluation.
     writing: BTreeSet<(String, [i32; 3])>,
-    /// Armed pulse gates: ticks left before their output clears.
-    clearing: BTreeMap<(String, [i32; 3]), u8>,
     /// Wire posts queued for the next power solve.
     posts: BTreeSet<(String, [i32; 3])>,
     /// Relay plates queued so their adjacent cables can be found at the tick.
@@ -1135,7 +1134,20 @@ impl BlockPart for RedstonePart {
             with_state(|state| {
                 state.relays.insert((dimension.to_owned(), pos));
             });
-        } else if plate_of(&view).is_some() {
+        } else if let Some(plate) = plate_of(&view) {
+            // Upstream's `neighborChanged` schedules the pulse clear on a rising
+            // edge; a block tick is saved with its chunk, so a clear still pending
+            // at unload runs on the next load (`willTickThisTick` is the engine's
+            // own dedupe of an already-queued tick). A steady or falling input
+            // schedules nothing.
+            if plate.gate == Gate::Pulse
+                && let Some(delay) = pulse_clear_delay(
+                    plate.inputs[Side::B.index()],
+                    world_input_b(level, pos, plate),
+                )
+            {
+                let _ = level.schedule_block_tick(pos, event.state.block(), delay);
+            }
             mark(dimension, pos, false);
         } else if bitwise_of(&view).is_some() {
             mark_bitwise(dimension, pos);
@@ -2040,7 +2052,9 @@ fn apply_plates(host: &mut dyn ServerHost, level: LevelRef, dimension: &str) {
         }
         // Upstream schedules its one-tick update only when the *input state*
         // changed (`neighborChanged`), and the tick then moves the stored bit.
-        let (inputs, powered, clear_in) = match plate.gate {
+        // The clear is scheduled from `neighbor_changed`, where the level's
+        // ticks host is in hand; this pass only stores the bits.
+        let (inputs, powered, _) = match plate.gate {
             Gate::Pulse => {
                 let stored_b = plate.inputs[Side::B.index()];
                 let world_b = inputs[Side::B.index()];
@@ -2069,71 +2083,63 @@ fn apply_plates(host: &mut dyn ServerHost, level: LevelRef, dimension: &str) {
         let Some(new) = with_inputs(host, current, plate.gate, inputs, powered) else {
             continue;
         };
-        if write_state(host, level, dimension, pos, current, new)
-            && let Some(ticks) = clear_in
-        {
-            with_state(|state| {
-                if state.clearing.len() < MAX_DIRTY {
-                    // Upstream's `willTickThisTick` guard: an already scheduled
-                    // clear keeps its due tick, so a second edge cannot extend it.
-                    state
-                        .clearing
-                        .entry((dimension.to_owned(), pos))
-                        .or_insert(ticks);
-                }
-            });
+        if !write_state(host, level, dimension, pos, current, new) {
+            continue;
         }
     }
 }
 
-/// Clear the pulse outputs whose two-tick timer is due, before this tick's dirty
-/// batch runs. Upstream's `PulseGateBlock.tick` only drops `powered`.
-fn clear_due_pulses(host: &mut dyn ServerHost, level: LevelRef, dimension: &str) {
-    let due: Vec<[i32; 3]> = {
-        let ready: Vec<(String, [i32; 3])> = with_state(|state| {
-            let ready: Vec<(String, [i32; 3])> = state
-                .clearing
-                .keys()
-                .filter(|(dim, _)| dim == dimension)
-                .cloned()
-                .collect();
-            ready
-        });
-        let mut due = Vec::with_capacity(ready.len());
-        for key in ready {
-            let decision = with_state(|state| {
-                let remaining = state.clearing.get(&key).copied()?;
-                match pulse_tick(remaining) {
-                    PulseTick::Waiting(left) => {
-                        state.clearing.insert(key.clone(), left);
-                        None
-                    }
-                    PulseTick::Cleared => {
-                        state.clearing.remove(&key);
-                        Some(key.1)
-                    }
-                }
-            });
-            if let Some(pos) = decision {
-                due.push(pos);
-            }
-        }
-        due
+/// The world's bit on a plate's B input side, read in `neighbor_changed` where
+/// the host is a level ticks host: a plate of this port answers from its own
+/// stored state (the engine's directional query disagrees for plates, as
+/// [`signal_toward`] records), every other block through the engine's own
+/// `getSignal`.
+fn world_input_b(level: &mut dyn LevelTicksHost, pos: [i32; 3], plate: Plate) -> bool {
+    let dir = input_direction(plate.attachment, plate.rotation, Side::B);
+    let neighbour_pos = offset(pos, dir);
+    let Some(state) = level.block_state(neighbour_pos) else {
+        return false;
     };
-    for pos in due {
-        let Some(current) = block_state(host, level, pos) else {
-            continue;
+    if let Some(text) = level.state_string(state)
+        && let Some(source) = plate_of(&parse_view(&text))
+    {
+        return source.gate.signal_with_powered(
+            source.inputs,
+            source.powered,
+            source.attachment,
+            source.rotation,
+            dir.opposite(),
+        ) > 0;
+    }
+    level.signal(neighbour_pos, from_dir(dir)) > 0
+}
+
+/// The pulse gate's due clear: upstream's `PulseGateBlock.tick` runs as a block
+/// tick, which the level saves with its chunk, so a clear still pending when
+/// the chunk unloaded runs on the next load instead of being lost.
+struct PulseClearPart;
+
+#[mod_api::horizon_part]
+impl BlockPart for PulseClearPart {
+    fn tick_block(&self, level: &mut dyn LevelWriteHost, event: &mut TickBlockEvent) -> Flow {
+        let pos = [event.pos.x, event.pos.y, event.pos.z];
+        let Some(text) = level.state_string(event.state) else {
+            return Flow::Continue;
         };
-        let Some(plate) = host_view(host, current).as_ref().and_then(plate_of) else {
-            continue;
-        };
-        if plate.gate != Gate::Pulse || !plate.powered {
-            continue;
+        if plate_of(&parse_view(&text))
+            .is_none_or(|plate| plate.gate != Gate::Pulse || !plate.powered)
+        {
+            return Flow::Continue;
         }
-        let Some(new) = with_inputs(host, current, Gate::Pulse, plate.inputs, false) else {
-            continue;
-        };
-        write_state(host, level, dimension, pos, current, new);
+        if level.set_block_property(
+            pos,
+            "powered",
+            "false",
+            (BlockUpdateFlags::NEIGHBORS | BlockUpdateFlags::CLIENTS).bits(),
+        ) {
+            return Flow::Cancel;
+        }
+        Flow::Continue
     }
 }
 
@@ -2219,7 +2225,6 @@ pub fn on_level_tick_post(host: &mut dyn ServerHost, level: LevelRef) {
     for pos in relays {
         mark_cables_around(host, level, dimension, pos);
     }
-    clear_due_pulses(host, level, dimension);
     solve_posts(host, level, dimension);
     solve_wires(host, level, dimension);
     solve_cables(host, level, dimension);
@@ -2279,7 +2284,6 @@ fn evict_node(state: &mut State, key: &(String, [i32; 3])) {
     state.wires_prune.remove(key);
     state.cables.remove(key);
     state.placed.remove(key);
-    state.clearing.remove(key);
     state.posts.remove(key);
     state.relays.remove(key);
 }
@@ -2298,7 +2302,6 @@ fn evict_chunk(state: &mut State, dimension: &str, chunk: [i32; 2]) {
     state.writing.retain(|key| !stale(key));
     state.posts.retain(|key| !stale(key));
     state.relays.retain(|key| !stale(key));
-    state.clearing.retain(|key, _| !stale(key));
     state.wire_power.retain(|key, _| !stale(key));
     state.cable_power.retain(|key, _| !stale(key));
     state.bitwise_power.retain(|key, _| !stale(key));
@@ -2632,6 +2635,9 @@ pub fn register(r: &mut dyn Registrar) {
         let key = r.block_key(id);
         r.block_part(key, ClickPart);
     }
+    // The pulse gate's clear also runs as a block tick, saved with its chunk.
+    let pulse = r.block_key("morered:pulse_gate");
+    r.block_part(pulse, PulseClearPart);
 }
 
 // ---------------------------------------------------------------------------

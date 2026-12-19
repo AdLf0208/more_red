@@ -20,6 +20,10 @@
 #    stays powered, a falling edge keeps it off, a new edge pulses again; a
 #    diode in the same wiring holds (differential) and stone emits nothing
 #  - a pulse drives a latch (another gate), which records and holds it
+#  - pulse persistence: armed from B, the rig's chunk unloaded (teleport 512
+#    blocks away), then back: the block tick saved with the chunk dropped
+#    `powered`; the same rig clears without leaving, and a stone gate stays
+#    dark
 #  - all 96 pulse states are accepted (`setblock` with every property)
 #  - counterfactual: the gate replaced by stone, all inputs powered -> dark
 #  - bitwise NOT: cable A channel 1 high writes channel 1 low on cable B (lamp
@@ -48,8 +52,8 @@
 #    at rotation 2
 set -euo pipefail
 
-CLONE=/home/adlf/Desktop/all_the_mods_10_rust_rewrite
-PORT=$CLONE/ports/morered
+CLONE=${CLONE:-$PWD}
+PORT=${PORT:-$CLONE}
 # The package (0.2.0) carries its own content and its native code, so the game must be
 # built by the launcher with this `.hmod` installed:
 #   horizon-launcher native-build ports/morered --instance <i> --trust-native-code
@@ -231,45 +235,49 @@ expect_outputs() { # channel-1 lit, channel-5 lit
 
 SAMPLES=$SCRATCH/pulse-samples.txt
 SAMPLE_IN=$SCRATCH/pulse-samples.in
-# Raise B at (0,64,1) and sample the pulse gate in the same script, one
-# command per tick, so the 2-tick `powered` window is visible. Fails unless a
-# `powered=true` sample is followed by the clear (`input_b=true,powered=false`).
+# Raise B at (0,64,1) and sample the pulse gate and its lamp in the same
+# script, one command per tick. The lamp records the pulse: it stays lit four
+# ticks after the pulse's power drops (RedstoneLampBlock schedules its off),
+# so the 2-tick `powered` window is observable through it even though a ctl
+# read lags the world by about a tick. Fails unless a lit lamp sample is
+# followed by the gate's clear (`input_b=true,powered=false`).
 pulse_sample() {
-    local seen_high=0 cleared=0 line state
+    local seen_lit=0 cleared=0 line state
     {
         echo "command execute in minecraft:the_end run setblock 0 64 1 minecraft:redstone_block"
-        for _ in $(seq 1 20); do
+        for _ in $(seq 1 12); do
             # `script` runs lines back to back, so without an explicit tick
-            # between samples all 20 reads land inside the 2-tick pulse.
+            # between samples all reads land in the same tick.
             echo "wait 1"
+            echo "block 0 64 -1"
             echo "block 0 64 0"
         done
     } > "$SAMPLE_IN"
     ctl script "$SAMPLE_IN" > "$SAMPLES" || true
-    echo "-- pulse samples --"
+    echo "-- pulse samples (lamp, gate) --"
     while IFS= read -r line; do
         state=$(echo "$line" | jq -r '.state // empty')
         [ -n "$state" ] || continue
-        echo "  $state"
         case "$state" in
-            *powered=true*) seen_high=1 ;;
-            *input_b=true,powered=false*)
-                if [ "$seen_high" = 1 ]; then
+            *redstone_lamp*lit=true*) seen_lit=1; echo "  lamp lit: $state" ;;
+            *pulse_gate*input_b=true,powered=false*)
+                if [ "$seen_lit" = 1 ]; then
                     cleared=1
+                    echo "  gate cleared: $state"
                     break
                 fi
                 ;;
         esac
     done < "$SAMPLES"
-    if [ "$seen_high" != 1 ]; then
-        echo "FAIL: no powered=true sample after the rising edge" >&2
+    if [ "$seen_lit" != 1 ]; then
+        echo "FAIL: the pulse never lit the lamp after the rising edge" >&2
         exit 1
     fi
     if [ "$cleared" != 1 ]; then
         echo "FAIL: the sample never showed the pulse clear (input_b=true,powered=false)" >&2
         exit 1
     fi
-    echo "pulse: armed and cleared in the sampled window"
+    echo "pulse: lit the lamp and cleared in the sampled window"
 }
 
 cleanup() {
@@ -372,6 +380,10 @@ setblock "0 64 -1 minecraft:redstone_lamp"
 setblock "0 64 0 morered:and_gate[facing=down,rotation=0,input_a=false,input_b=false,input_c=false]"
 ctl wait 6
 if [ "$SELFTEST" = 1 ]; then
+    # The hosted inverted leg accepts a failed run only when this marker is in
+    # the log (ports/_shared/github-actions-pipeline.md); the assertion below
+    # must then fail, because the unpowered gate is dark.
+    echo "(selftest, must fail): the unpowered AND gate is asserted lit"
     expect_lamp true   # selftest: the unpowered gate is asserted lit (must FAIL)
 else
     expect_lamp false
@@ -593,6 +605,81 @@ setblock "-1 64 0 minecraft:redstone_block"
 setblock "0 64 -1 minecraft:redstone_lamp"
 ctl wait 6
 expect_lamp false
+
+echo "== pulse persistence: the clear is a block tick saved with its chunk =="
+# A second rig far from the origin, where only the player keeps chunks loaded
+# (the dragon arena ticket holds the origin), so a teleport away really
+# unloads it and the pending clear is saved with the chunk.
+P_X=2000; P_Y=64; P_Z=0; FAR_X=2512
+ctl command "execute in minecraft:the_end run tp @s $FAR_X.5 $P_Y $P_Z.5" >/dev/null
+ctl wait 40
+ctl command "execute in minecraft:the_end run fill $((FAR_X-4)) $((P_Y-1)) -4 $((FAR_X+4)) $((P_Y-1)) 4 minecraft:stone" >/dev/null
+ctl command "execute in minecraft:the_end run fill $((FAR_X-4)) $P_Y -4 $((FAR_X+4)) $((P_Y+3)) 4 minecraft:air" >/dev/null
+ctl command "execute in minecraft:the_end run tp @s $P_X.5 $P_Y $P_Z.5" >/dev/null
+ctl wait 20
+ctl command "execute in minecraft:the_end run fill $((P_X-2)) $((P_Y-1)) -2 $((P_X+2)) $((P_Y-1)) 2 minecraft:stone" >/dev/null
+ctl command "execute in minecraft:the_end run fill $((P_X-2)) $P_Y -2 $((P_X+2)) $((P_Y+3)) 2 minecraft:air" >/dev/null
+setblock "$P_X $P_Y -1 minecraft:redstone_lamp"
+setblock "$P_X $P_Y 0 morered:pulse_gate[facing=down,rotation=0,input_b=false,powered=false]"
+ctl wait 6
+expect_state_has $P_X $P_Y 0 "input_b=false,powered=false"
+
+echo "== pulse control: the same rig clears in the window without leaving =="
+setblock "$P_X $P_Y 1 minecraft:redstone_block"
+ctl wait 6
+expect_state_has $P_X $P_Y 0 "input_b=true,powered=false"
+echo "pulse control: armed and cleared without a chunk unload"
+
+echo "== stone control: the same rig with stone stays dark =="
+setblock "$P_X $P_Y 0 minecraft:stone"
+setblock "$P_X $P_Y -1 minecraft:redstone_lamp"
+ctl wait 4
+expect_lamp_at $P_X $P_Y -1 false
+setblock "$P_X $P_Y 1 minecraft:air"
+setblock "$P_X $P_Y 0 morered:pulse_gate[facing=down,rotation=0,input_b=false,powered=false]"
+ctl wait 4
+expect_state_has $P_X $P_Y 0 "input_b=false,powered=false"
+
+echo "== armed, chunk unloaded, back: the clear is saved, not lost =="
+# Arm from B and leave in the same tick, stay away long enough for the chunk
+# to unload (its pending block tick is saved with it), then return: the saved
+# tick fires and drops `powered`, keeping `input_b`. The 0.2.4 package kept the
+# clear in memory, so its gate came back still powered.
+PULSE_RELOAD=$SCRATCH/pulse-reload.in
+{
+    echo "command execute in minecraft:the_end run setblock $P_X $P_Y 1 minecraft:redstone_block"
+    echo "command execute in minecraft:the_end run tp @s $FAR_X.5 $P_Y $P_Z.5"
+    echo "wait 100"
+    echo "block $P_X $P_Y 0"
+    echo "command execute in minecraft:the_end run tp @s $P_X.5 $P_Y $P_Z.5"
+    echo "wait 1"
+    echo "block $P_X $P_Y 0"
+    echo "wait 2"
+    echo "block $P_X $P_Y 0"
+    echo "wait 6"
+    echo "block $P_X $P_Y 0"
+} > "$PULSE_RELOAD"
+ctl script "$PULSE_RELOAD" > "$SCRATCH/pulse-reload.out" || true
+echo "-- pulse reload timeline: away (must read loaded:false), then after the return --"
+while IFS= read -r line; do
+    echo "  $line"
+done < "$SCRATCH/pulse-reload.out"
+# The away read must show the rig's chunk unloaded: with it loaded, the clear
+# would prove nothing about the saved tick.
+away=$(grep -F '"pos":[2000,64,0]' "$SCRATCH/pulse-reload.out" | head -1)
+if echo "$away" | jq -e '.loaded == false' >/dev/null; then
+    echo "the rig's chunk was unloaded while away"
+else
+    echo "FAIL: the rig's chunk stayed loaded while away: $away" >&2
+    exit 1
+fi
+expect_state_has $P_X $P_Y 0 "input_b=true,powered=false"
+expect_lamp_at $P_X $P_Y -1 false
+setblock "$P_X $P_Y 1 minecraft:air"
+ctl wait 4
+# Back to the main rig area; the far platform unloads with the player gone.
+ctl command "execute in minecraft:the_end run tp @s 0.5 64 0.5" >/dev/null
+ctl wait 10
 
 echo "== wire: a three-wire line lights a lamp past its end =="
 # The lamp is placed before the source so its own neighbour update sees the
@@ -1621,4 +1708,4 @@ if [ -n "$WARNINGS" ]; then
     cp "$WARNINGS" /tmp/opencode/morered-bundled-content-warnings.txt
 fi
 
-echo "PASS: AND all-three lit, A+C dark, removal dark, NOT inverted, OR by A, multiplexer selects C/A, latch sets/holds/resets with complementary output, both-high dark and held set, pulse arms/clears/not-held/re-arms with a diode differential, pulse drives a latch, 96 pulse states accepted, stone counterfactual dark, 3-wire line lights its lamp, wire power decays 29,10,2,1,0 along 32 wires, far lamp dark and near lamp lit, source removal and stone source dead, middle wire removed drops the far side, wire feeds a diode, wire reads a lever and a repeater, a removed support disconnects its subwire, placed wire attaches to the clicked face, 64 wire states accepted, a broken wire drops one item per subwire (3 for three subwires and nothing for an empty wire) while a dirt control still drops one, bundled cable: relay channel 3 lights its lamp, channel 5 dark, a vanilla lamp beside the cable dead, source and middle-cable removal dark, stone relay dark, 64 cable states and 16 relay states accepted, bitwise NOT inverts cable channel 1 (source on dark, source removed 30 and lit), a diode in the same wiring passes it, a vanilla lamp on the plate's output face is dead, bitwise AND/OR/XOR/XNOR per-channel truth tables with channel 5 isolation, stone bitwise counterfactual dark, 144 bitwise states accepted and input_b rejected, wire posts: a spool links two posts 10 apart, the near post stores 14 and the far post 13 with its lamp lit, an unlinked control stays dark, cutting the link darkens the far post, the source removal drains both, the empty plate carries the link but emits nothing, the relay plate reads and emits on its sides, 96 post states accepted, the post/spool items and tab resolve, coloured cable: a red line lights its lamp with the plain wire decay, a blue line beside it stays dark, blue with its own source lights its own lamp, a powered blue line does not feed an adjacent red line, cutting the blue line darkens only its far side, a removed source drains only its own dye, plate placement sets facing from the clicked face and rotation from the clicked quadrant (the same quadrant at a yaw 180 degrees away is identical), a wooden rod turns a plate through all four rotations and the west lamp follows"
+echo "PASS: AND all-three lit, A+C dark, removal dark, NOT inverted, OR by A, multiplexer selects C/A, latch sets/holds/resets with complementary output, both-high dark and held set, pulse arms/clears/not-held/re-arms with a diode differential, pulse drives a latch, the pulse clear survives a chunk unload (armed from B, unloaded 512 blocks away, cleared on return, no-unload control clears, stone control dark), 96 pulse states accepted, stone counterfactual dark, 3-wire line lights its lamp, wire power decays 29,10,2,1,0 along 32 wires, far lamp dark and near lamp lit, source removal and stone source dead, middle wire removed drops the far side, wire feeds a diode, wire reads a lever and a repeater, a removed support disconnects its subwire, placed wire attaches to the clicked face, 64 wire states accepted, a broken wire drops one item per subwire (3 for three subwires and nothing for an empty wire) while a dirt control still drops one, bundled cable: relay channel 3 lights its lamp, channel 5 dark, a vanilla lamp beside the cable dead, source and middle-cable removal dark, stone relay dark, 64 cable states and 16 relay states accepted, bitwise NOT inverts cable channel 1 (source on dark, source removed 30 and lit), a diode in the same wiring passes it, a vanilla lamp on the plate's output face is dead, bitwise AND/OR/XOR/XNOR per-channel truth tables with channel 5 isolation, stone bitwise counterfactual dark, 144 bitwise states accepted and input_b rejected, wire posts: a spool links two posts 10 apart, the near post stores 14 and the far post 13 with its lamp lit, an unlinked control stays dark, cutting the link darkens the far post, the source removal drains both, the empty plate carries the link but emits nothing, the relay plate reads and emits on its sides, 96 post states accepted, the post/spool items and tab resolve, coloured cable: a red line lights its lamp with the plain wire decay, a blue line beside it stays dark, blue with its own source lights its own lamp, a powered blue line does not feed an adjacent red line, cutting the blue line darkens only its far side, a removed source drains only its own dye, plate placement sets facing from the clicked face and rotation from the clicked quadrant (the same quadrant at a yaw 180 degrees away is identical), a wooden rod turns a plate through all four rotations and the west lamp follows"
