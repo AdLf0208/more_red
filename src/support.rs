@@ -10,7 +10,8 @@
 //! `native_set_block`); every one of those calls is now a documented SDK host or level call. The
 //! behaviour is the same one-tick staged model: a plate's inputs are recomputed and written at
 //! `level_tick_post`, the wire/cable/post solves run there as a worklist, and the pulse gate's
-//! clear counts down in memory.
+//! clear is a scheduled block tick, so a clear pending at chunk unload is saved with the chunk
+//! and runs on the next load.
 //!
 //! Two things moved because the SDK cannot express them the old way, and both are recorded in
 //! `notes.md`:
@@ -20,7 +21,8 @@
 //!   post links in a cache that the block entity's `block_entity_on_load` seeds from its saved
 //!   data and every write updates;
 //! * `update_shape` gets no sturdy-face query, so a wire's subwires are pruned by the next solve
-//!   through `level_block_face_sturdy` instead of in the shape update itself.
+//!   through `level_block_face_sturdy` instead of in the shape update itself; the hook is used
+//!   only for the neighbour-became-air materialisation, which it queues for the tick.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Mutex, MutexGuard, OnceLock};
@@ -28,21 +30,36 @@ use std::sync::{Mutex, MutexGuard, OnceLock};
 use mod_api::{
     self, BlockClick, BlockEntityEvent, BlockEntityOnLoadEvent, BlockEntityPart,
     BlockEntityTypeKey, BlockEntityUpdateTagEvent, BlockFace, BlockPart, BlockSignalEvent,
-    BlockState, BlockUpdateFlags, Compound, Direction, HostSide, InteractionResult,
-    IsSignalSourceEvent, ItemStack, LevelDimension, LevelHost, LevelRef, LevelTicksHost,
-    LootDropsEvent, NeighborChangedEvent, NeighbourUpdate, Registrar, ServerHost,
-    StateForPlacementEvent, SupportType, Tag, UseItemOnEvent,
+    BlockState, BlockUpdateFlags, ClientHost, Compound, Direction, Flow, Hand, Host, HostSide,
+    InteractionResult, IsSignalSourceEvent, ItemPart, ItemStack, LevelDimension, LevelHost,
+    LevelRef, LevelTicksHost, LevelWriteHost, LootDropsEvent, MenuButtonEvent, MenuContainer,
+    MenuExtraDataEvent, MenuPart, MenuSlotPickupEvent, MenuSlotTakeEvent, NeighborChangedEvent,
+    NeighbourUpdate, OnBlockPlacedByEvent, PlayerContainerOpenEvent, PlayerRef, Registrar, Screen,
+    ScreenClickEvent, ScreenDrawEvent, ScreenEvent, ServerHost, StateForPlacementEvent,
+    SupportType, Tag, TickBlockEvent, UpdateShapeEvent, UseItemOnEvent, UseOnEvent,
+    UseWithoutItemEvent, serde_json::Value,
 };
 
+use mod_api::{
+    ClipBlock, ClipFluid, HostTransaction, ItemPlace, ItemResource, ModContainer, Recipe,
+};
+
+use crate::runtime::{AttachFace, hex_placement, hex_power, hex_reading_direction};
 use crate::runtime::{
     Attached, BitwiseGate, CHANNELS, CableColor, CablePower, Channel, ChannelPower, Dir, Gate,
-    POST_LINK_RANGE, PostKind, PostLinks, PulseTick, Side, SpoolClick, bitwise_output,
-    cable_channel_power, cable_power, connects, foreign_signal, in_chunk, input_direction,
-    latch_powered, output_direction, perpendicular, placement, placement_attached, plate_seed,
-    post_power, post_signal, pulse_tick, pulse_update, relay_seed, relay_signal, retained,
-    rod_rotation, same_wire_block, shares_attachment, source_power, spool_click, vanilla_source,
-    wire_power, wire_signal,
+    InventoryStack, POST_LINK_RANGE, PostKind, PostLinks, Side, SlotTake, SolderingIngredient,
+    SolderingRecipe, SpoolClick, bitwise_output, bundled_post_power, cable_channel_power,
+    cable_power, can_assemble, connects, decode_soldering_list, destroy_clicked_segment,
+    empty_wire_kept, encode_soldering_list, foreign_signal, in_chunk, input_direction,
+    latch_powered, materialises_empty_wire, output_direction, perpendicular, placement,
+    placement_attached, plan_for_result, plate_seed, post_power, post_signal, power_signal,
+    pulse_clear_delay, pulse_update, relay_seed, relay_signal, rematerialises_on_shape_update,
+    retained, rod_rotation, same_wire_block, selection_order, shares_attachment,
+    soldering_button_at, soldering_button_rect, source_power, spool_click, vanilla_source,
+    wire_power, wire_signal, with_added_subwire,
 };
+
+use crate::runtime::{SpoolWear, enter_fraction, exit_fraction, in_cell, slack_points, spool_wear};
 
 /// Entries one tick may apply; a safety budget against runaway feedback.
 const MAX_DIRTY: usize = 4096;
@@ -64,15 +81,30 @@ const CHANNEL_PROP: &str = "channel";
 const CONNECTIONS_TAG: &str = "connections";
 /// The red-alloy wire spool (`MoreRed.java` `REDWIRE_SPOOL`).
 const SPOOL_ITEM: &str = "morered:redwire_spool";
+/// The bundled cable spool (`MoreRed.java` `BUNDLED_CABLE_SPOOL`): the same
+/// item class over the `morered:bundled_cable_posts` block tag.
+const BUNDLED_SPOOL_ITEM: &str = "morered:bundled_cable_spool";
+/// The bundled cable post (`MoreRed.java` `BUNDLED_CABLE_POST`).
+const BUNDLED_POST_BLOCK: &str = "morered:bundled_cable_post";
 /// The wooden rods a plate turns for (`Tags.Items.RODS_WOODEN`; the port ships
 /// the tag with `minecraft:stick`).
 const ROD_TAG: &str = "c:rods/wooden";
+/// The soldering table (`MoreRed.java` `SOLDERING_TABLE`).
+const SOLDERING_TABLE_BLOCK: &str = "morered:soldering_table";
+/// Its menu type (`data/morered/horizon/menu/soldering_table.json`).
+const SOLDERING_MENU: &str = "morered:soldering_table";
+/// Its recipe type (`SolderingRecipe`): a mod-owned type the port matches itself.
+const SOLDERING_RECIPE_TYPE: &str = "morered:soldering";
 
-/// The three block entity types this port declares.
+/// The five block entity types this port declares.
 static WIRE_TYPE: OnceLock<BlockEntityTypeKey> = OnceLock::new();
 static CABLE_TYPE: OnceLock<BlockEntityTypeKey> = OnceLock::new();
 static BITWISE_TYPE: OnceLock<BlockEntityTypeKey> = OnceLock::new();
 static POST_TYPE: OnceLock<BlockEntityTypeKey> = OnceLock::new();
+static BUNDLED_POST_TYPE: OnceLock<BlockEntityTypeKey> = OnceLock::new();
+/// The soldering table's item, to size its lazy container before its menu is
+/// built (`SolderingUsePart::use_without_item`).
+static SOLDERING_ITEM: OnceLock<mod_api::ItemKey> = OnceLock::new();
 
 /// The port's cross-hook state. `Hooks` and Parts are `Send + Sync`, and a Part is
 /// constructed by `register` once, so the shared sets live behind this lock (never a
@@ -89,17 +121,22 @@ struct State {
     /// A state written by `/setblock` is not a neighbour change: upstream keeps a forced
     /// subwire until one of its neighbours changes.
     wires_prune: BTreeSet<(String, [i32; 3])>,
+    /// Empty wire blocks queued for the edge check: one with no rendered edge is removed.
+    empty_wires: BTreeSet<(String, [i32; 3])>,
+    /// Wires queued to re-run the empty-wire materialisation after a neighbour
+    /// became air (`AbstractWireBlock.neighborChanged`).
+    materialise: BTreeSet<(String, [i32; 3])>,
     /// Bundled cables queued for the next channel solve.
     cables: BTreeSet<(String, [i32; 3])>,
     /// Plates placed/changed this tick: notify their neighbours even when the
     /// stored inputs did not change (upstream's `onPlace` does).
     placed: BTreeSet<(String, [i32; 3])>,
+    /// Hexidecrubrometers queued to re-read their input at the next level tick.
+    hexes: BTreeSet<(String, [i32; 3])>,
     /// Positions this port is writing right now. The engine reports the write
     /// as `block_changed`; that is a state refinement, not a placement, so it
     /// must not seed another evaluation.
     writing: BTreeSet<(String, [i32; 3])>,
-    /// Armed pulse gates: ticks left before their output clears.
-    clearing: BTreeMap<(String, [i32; 3]), u8>,
     /// Wire posts queued for the next power solve.
     posts: BTreeSet<(String, [i32; 3])>,
     /// Relay plates queued so their adjacent cables can be found at the tick.
@@ -116,6 +153,18 @@ struct State {
     /// Posts' links, seeded the same way (`block_changed` cannot read the block
     /// entity of a post that is being removed).
     post_links: BTreeMap<(String, [i32; 3]), PostLinks>,
+    /// Bundled cable posts' sixteen-channel power, seeded the same way (the
+    /// relay's `block_signal` cannot reach a block entity).
+    bundled_power: BTreeMap<(String, [i32; 3]), ChannelPower>,
+    /// The player who last opened each soldering table's menu, with their
+    /// dimension, by position (the tick knows only the position).
+    soldering_openers: BTreeMap<[i32; 3], (String, u128)>,
+    /// The result each soldering table's slot last showed, by position, so its
+    /// tick can pay for a take it observes (`menu_slot_take` does not reach the
+    /// hosting player at this pin, the ironfurnaces finding).
+    soldering_shown: BTreeMap<(String, [i32; 3]), (String, u32)>,
+    /// The recipe button each soldering table's menu last chose, by position.
+    soldering_selected: BTreeMap<(String, [i32; 3]), usize>,
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -287,6 +336,19 @@ fn dir_of(value: &str) -> Option<Dir> {
     })
 }
 
+/// The face a `[x, y, z]` step names (`Direction` from its normal), or `None`.
+fn dir_from_step([x, y, z]: [i32; 3]) -> Option<Dir> {
+    Some(match (x, y, z) {
+        (0, -1, 0) => Dir::Down,
+        (0, 1, 0) => Dir::Up,
+        (0, 0, -1) => Dir::North,
+        (0, 0, 1) => Dir::South,
+        (-1, 0, 0) => Dir::West,
+        (1, 0, 0) => Dir::East,
+        _ => return None,
+    })
+}
+
 /// The template's `axis` value for a face: the content file's shape selector
 /// (a wire cannot declare a shape keyed on one of its own booleans, and the
 /// pin's state order rules out a template property sorting after them).
@@ -441,6 +503,19 @@ fn decode_post_links(nbt: &Compound) -> PostLinks {
     )
 }
 
+/// The bundled post's saved compound: `power` (sixteen channels, upstream's
+/// byte array) beside the inherited `connections`.
+fn encode_bundled_post(power: ChannelPower, links: &PostLinks) -> Compound {
+    let mut nbt = encode_channel_power(power);
+    let entries = links
+        .offsets()
+        .iter()
+        .map(|offset| Tag::IntArray(offset.to_vec()))
+        .collect();
+    nbt.insert(CONNECTIONS_TAG.into(), Tag::List(entries));
+    nbt
+}
+
 // ---------------------------------------------------------------------------
 // Reading the port's blocks out of a state
 // ---------------------------------------------------------------------------
@@ -466,6 +541,44 @@ fn plate_of(view: &View) -> Option<Plate> {
         inputs: [input("input_a"), input("input_b"), input("input_c")],
         powered: input("powered"),
     })
+}
+
+/// The hexidecrubrometer's content id.
+const HEX_BLOCK: &str = "morered:hexidecrubrometer";
+
+/// A hexidecrubrometer read from its state: the attachment face, the horizontal
+/// display facing and the strength it shows.
+struct Hex {
+    face: AttachFace,
+    facing: Dir,
+    power: u8,
+}
+
+fn hex_of(view: &View) -> Option<Hex> {
+    if view.name != HEX_BLOCK {
+        return None;
+    }
+    Some(Hex {
+        face: view
+            .property("face")
+            .and_then(AttachFace::from_name)
+            .unwrap_or(AttachFace::Wall),
+        facing: view
+            .property("facing")
+            .and_then(dir_of)
+            .unwrap_or(Dir::North),
+        power: view.int("power").unwrap_or(0),
+    })
+}
+
+/// Queue a hexidecrubrometer whose neighbour changed (or which was placed) for
+/// the next level tick: its input is read where the level can be read.
+fn mark_hex(dimension: &str, pos: [i32; 3]) {
+    with_state(|state| {
+        if state.hexes.len() < MAX_DIRTY {
+            state.hexes.insert((dimension.to_owned(), pos));
+        }
+    });
 }
 
 /// A wire's subwires from its state, or `None` for another block. The plain
@@ -567,6 +680,43 @@ fn post_of(view: &View) -> Option<Post> {
     })
 }
 
+/// A bundled cable post read from its state (`facing` only; the sixteen
+/// channel powers live in its block entity,
+/// `BundledCablePostBlockEntity.byte[16] power`).
+struct BundledPost {
+    attachment: Dir,
+}
+
+fn bundled_post_of(view: &View) -> Option<BundledPost> {
+    if view.name != BUNDLED_POST_BLOCK {
+        return None;
+    }
+    Some(BundledPost {
+        attachment: dir_of(view.property("facing")?)?,
+    })
+}
+
+/// The two post families. A spool links only posts of its own family
+/// (upstream: two item classes over `morered:redwire_posts` and
+/// `morered:bundled_cable_posts`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PostFamily {
+    /// The three red-alloy posts (vanilla POWER in the state).
+    RedAlloy,
+    /// `morered:bundled_cable_post` (sixteen channels in its block entity).
+    Bundled,
+}
+
+fn post_family(view: &View) -> Option<PostFamily> {
+    if post_of(view).is_some() {
+        Some(PostFamily::RedAlloy)
+    } else if bundled_post_of(view).is_some() {
+        Some(PostFamily::Bundled)
+    } else {
+        None
+    }
+}
+
 /// Whether a block id is one of the families whose saved compound is a block entity
 /// this port declares. Those states are written property by property so the entity
 /// survives (`LevelRef::set_block` drops it).
@@ -576,12 +726,21 @@ fn has_block_entity(name: &str) -> bool {
         || CableColor::from_id(name).is_some()
         || BitwiseGate::from_id(name).is_some()
         || PostKind::from_id(name).is_some()
+        || name == BUNDLED_POST_BLOCK
 }
 
 /// The families that are six subwires in one cell: the red alloy wire, the
 /// bundled cable, and the sixteen coloured network cables.
 fn is_subwire_block(name: &str) -> bool {
     name == WIRE_BLOCK || name == CABLE_BLOCK || CableColor::from_id(name).is_some()
+}
+
+/// Whether a block name is air (`Level.isEmptyBlock`: the air blocks only).
+fn is_air_name(name: &str) -> bool {
+    matches!(
+        name,
+        "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air"
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -620,6 +779,24 @@ fn mark_wire_prune(dimension: &str, pos: [i32; 3]) {
         }
         if state.wires_prune.len() < MAX_DIRTY {
             state.wires_prune.insert(key);
+        }
+    });
+}
+
+/// Queue an empty wire block for the edge check at the next level tick.
+fn mark_empty_wire(dimension: &str, pos: [i32; 3]) {
+    with_state(|state| {
+        if state.empty_wires.len() < MAX_DIRTY {
+            state.empty_wires.insert((dimension.to_owned(), pos));
+        }
+    });
+}
+
+/// Queue a wire whose neighbour became air for the materialisation pass.
+fn mark_materialise(dimension: &str, pos: [i32; 3]) {
+    with_state(|state| {
+        if state.materialise.len() < MAX_DIRTY {
+            state.materialise.insert((dimension.to_owned(), pos));
         }
     });
 }
@@ -823,6 +1000,39 @@ fn write_bitwise_power(
 ) -> bool {
     with_state(|state| {
         state.bitwise_power.insert(key_of(dimension, pos), power);
+    });
+    merge_entity(host, level, pos, encode_channel_power(power))
+}
+
+fn bundled_power_at(
+    host: &dyn ServerHost,
+    level: LevelRef,
+    dimension: &str,
+    pos: [i32; 3],
+) -> ChannelPower {
+    if let Some(power) =
+        with_state(|state| state.bundled_power.get(&key_of(dimension, pos)).copied())
+    {
+        return power;
+    }
+    let power = entity_data(host, level, pos)
+        .map(|data| decode_channel_power(&data))
+        .unwrap_or(ChannelPower::NONE);
+    with_state(|state| {
+        state.bundled_power.insert(key_of(dimension, pos), power);
+    });
+    power
+}
+
+fn write_bundled_power(
+    host: &mut dyn ServerHost,
+    level: LevelRef,
+    dimension: &str,
+    pos: [i32; 3],
+    power: ChannelPower,
+) -> bool {
+    with_state(|state| {
+        state.bundled_power.insert(key_of(dimension, pos), power);
     });
     merge_entity(host, level, pos, encode_channel_power(power))
 }
@@ -1066,6 +1276,12 @@ impl BlockPart for RedstonePart {
             event.signal = 0;
             return;
         }
+        if bundled_post_of(&view).is_some() {
+            // `AbstractChanneledCablePostBlock` overrides neither `getSignal`
+            // nor `isSignalSource`: a bundled post emits no vanilla signal.
+            event.signal = 0;
+            return;
+        }
         if let Some(relay) = relay_of(&view) {
             // A relay is a weak source only: a direct answer would conduct
             // through the solid cable beside it and light a lamp above the cable.
@@ -1125,7 +1341,10 @@ impl BlockPart for RedstonePart {
         };
         let dimension = dimension_name(event.dimension);
         let pos = [event.pos.x, event.pos.y, event.pos.z];
-        if wire_attached_of(&view).is_some() {
+        if attached_of(&view).is_some_and(Attached::is_empty) {
+            // An empty wire block is kept only while an edge renders through it.
+            mark_empty_wire(dimension, pos);
+        } else if wire_attached_of(&view).is_some() {
             mark_wire_prune(dimension, pos);
         } else if cable_attached_of(&view).is_some() {
             mark_cable(dimension, pos);
@@ -1135,13 +1354,53 @@ impl BlockPart for RedstonePart {
             with_state(|state| {
                 state.relays.insert((dimension.to_owned(), pos));
             });
-        } else if plate_of(&view).is_some() {
+        } else if hex_of(&view).is_some() {
+            mark_hex(dimension, pos);
+        } else if let Some(plate) = plate_of(&view) {
+            // Upstream's `neighborChanged` schedules the pulse clear on a rising
+            // edge; a block tick is saved with its chunk, so a clear still pending
+            // at unload runs on the next load (`willTickThisTick` is the engine's
+            // own dedupe of an already-queued tick). A steady or falling input
+            // schedules nothing.
+            if plate.gate == Gate::Pulse
+                && let Some(delay) = pulse_clear_delay(
+                    plate.inputs[Side::B.index()],
+                    world_input_b(&*level, pos, plate),
+                )
+            {
+                let _ = level.schedule_block_tick(pos, event.state.block(), delay);
+            }
             mark(dimension, pos, false);
         } else if bitwise_of(&view).is_some() {
             mark_bitwise(dimension, pos);
-        } else if post_of(&view).is_some() {
+        } else if post_of(&view).is_some() || bundled_post_of(&view).is_some() {
             mark_post(dimension, pos);
         }
+    }
+
+    /// A neighbour's shape changed: `AbstractWireBlock.neighborChanged`
+    /// materialises an empty wire into a neighbour that just became air. This
+    /// hook carries the changed direction, position and state; its level is
+    /// read-only, so the wire is queued and the write happens at the level tick.
+    fn update_shape(
+        &self,
+        level: &mut dyn LevelTicksHost,
+        event: &mut UpdateShapeEvent,
+    ) -> Option<BlockState> {
+        let view = level_view(level, event.state)?;
+        let attached = attached_of(&view)?;
+        let neighbour_air = level
+            .state_string(event.neighbour)
+            .is_some_and(|text| is_air_name(&parse_view(&text).name));
+        if rematerialises_on_shape_update(attached, to_dir(event.direction), neighbour_air) {
+            mark_materialise(
+                dimension_name(event.dimension),
+                [event.pos.x, event.pos.y, event.pos.z],
+            );
+        }
+        // Never replaces a wire's shape here: the subwire prune stays with the
+        // solve (this host has no sturdy query) and materialisation is queued.
+        None
     }
 
     /// `getStateForPlacement`: a plate attaches to the clicked face's opposite and
@@ -1155,7 +1414,41 @@ impl BlockPart for RedstonePart {
     ) -> Option<Option<BlockState>> {
         let view = level_view(level, event.state)?;
         let clicked = to_dir(event.context.face);
-        if post_of(&view).is_some() {
+        if hex_of(&view).is_some() {
+            // `HexidecrubrometerBlock.getStateForPlacement` reads the placer's look,
+            // not the clicked face: the nearest look axis is the attachment face and
+            // the display faces the player. The input power it reads there is left
+            // to the first evaluation (this host cannot read a signal), a recorded
+            // one-tick difference.
+            let (face, facing) = match event.context.source {
+                mod_api::PlacementSource::Player { yaw, pitch, .. } => hex_placement(yaw, pitch),
+                mod_api::PlacementSource::Directional { direction } => {
+                    let dir = to_dir(direction);
+                    let face = match dir {
+                        Dir::Down => AttachFace::Floor,
+                        Dir::Up => AttachFace::Ceiling,
+                        _ => AttachFace::Wall,
+                    };
+                    let facing = match dir {
+                        Dir::Down | Dir::Up => Dir::North,
+                        _ => dir.opposite(),
+                    };
+                    (face, facing)
+                }
+                _ => (AttachFace::Wall, Dir::North),
+            };
+            return state_with_level(
+                level,
+                event.state,
+                &[
+                    ("face", face.name()),
+                    ("facing", dir_name(facing)),
+                    ("power", "0"),
+                ],
+            )
+            .map(Some);
+        }
+        if post_of(&view).is_some() || bundled_post_of(&view).is_some() {
             // `AbstractPostBlock.getStateForPlacement`: attach to the clicked
             // face's opposite. Power starts at zero and the first solve fills it.
             return with_facing(level, event.state, clicked.opposite()).map(Some);
@@ -1206,8 +1499,9 @@ impl BlockPart for ClickPart {
         event: &mut UseItemOnEvent<'_>,
     ) -> Option<InteractionResult> {
         let stack = event.click.stack?;
-        let acted = if stack.item().id(&*host) == SPOOL_ITEM {
-            spool_click_at(host, event.click, stack)
+        let item = stack.item().id(&*host);
+        let acted = if let Some(family) = spool_family(&item) {
+            spool_click_at(host, event.click, family)
         } else {
             rotate_with_rod(host, event.click, stack)
         };
@@ -1219,7 +1513,25 @@ impl BlockPart for ClickPart {
 // The spool and the wooden rod
 // ---------------------------------------------------------------------------
 
-fn spool_click_at(host: &mut dyn ServerHost, click: &BlockClick<'_>, _stack: &ItemStack) -> bool {
+/// The post family a spool item links, or `None` for another item.
+fn spool_family(item_id: &str) -> Option<PostFamily> {
+    if item_id == SPOOL_ITEM {
+        Some(PostFamily::RedAlloy)
+    } else if item_id == BUNDLED_SPOOL_ITEM {
+        Some(PostFamily::Bundled)
+    } else {
+        None
+    }
+}
+
+/// The family of the post at `pos`, if that position holds one.
+fn post_family_at(host: &dyn ServerHost, level: LevelRef, pos: [i32; 3]) -> Option<PostFamily> {
+    let state = block_state(host, level, pos)?;
+    let view = host_view(host, state)?;
+    post_family(&view)
+}
+
+fn spool_click_at(host: &mut dyn ServerHost, click: &BlockClick<'_>, family: PostFamily) -> bool {
     let dimension = dimension_name(click.dimension);
     let pos = click.pos;
     let Some(level) = host.level(dimension) else {
@@ -1228,20 +1540,30 @@ fn spool_click_at(host: &mut dyn ServerHost, click: &BlockClick<'_>, _stack: &It
     let Some(state) = block_state(host, level, pos) else {
         return false;
     };
-    if host_view(host, state).is_none_or(|view| post_of(&view).is_none()) {
+    if host_view(host, state).is_none_or(|view| post_family(&view) != Some(family)) {
         return false;
     }
     let uuid = click.player;
     let stored = with_state(|state| state.spooled.get(&uuid).cloned());
-    // A post selected in another dimension cannot be connected to this one.
+    // A post selected in another dimension (or with the other family's spool)
+    // cannot be connected to this one.
     let selected = stored
         .as_ref()
-        .filter(|(dim, _)| dim == dimension)
+        .filter(|(dim, selected)| {
+            dim == dimension && post_family_at(host, level, *selected) == Some(family)
+        })
         .map(|(_, selected)| *selected);
     let connected =
         selected.is_some_and(|selected| posts_linked(host, level, dimension, pos, selected));
-    match spool_click(selected, pos, connected, POST_LINK_RANGE) {
-        SpoolClick::Select | SpoolClick::TooFar => {
+    let outcome = spool_click(selected, pos, connected, POST_LINK_RANGE);
+    // Upstream raytraces the sagging wire before the range check, for every
+    // unconnected pair, and clears the stored post on a hit.
+    let mut interrupted = false;
+    if let Some(first) = selected {
+        interrupted = first != pos && !connected && link_interrupted(host, level, first, pos);
+    }
+    match outcome {
+        SpoolClick::Select => {
             with_state(|state| {
                 state.spooled.insert(uuid, (dimension.to_owned(), pos));
             });
@@ -1259,16 +1581,104 @@ fn spool_click_at(host: &mut dyn ServerHost, click: &BlockClick<'_>, _stack: &It
                 state.spooled.remove(&uuid);
             });
         }
-        SpoolClick::Link => {
-            if let Some(selected) = selected {
-                link_posts(host, level, dimension, pos, selected);
-            }
+        SpoolClick::Link | SpoolClick::TooFar if interrupted => {
             with_state(|state| {
                 state.spooled.remove(&uuid);
             });
         }
+        SpoolClick::Link => {
+            if let Some(selected) = selected {
+                link_posts(host, level, dimension, pos, selected);
+            }
+            wear_spool(host, uuid, click.hand);
+            with_state(|state| {
+                state.spooled.remove(&uuid);
+            });
+        }
+        SpoolClick::TooFar => {
+            with_state(|state| {
+                state.spooled.insert(uuid, (dimension.to_owned(), pos));
+            });
+        }
     }
     true
+}
+
+/// `ItemStack.hurtAndBreak(1, player, slot)`: one damage on a made link, and
+/// the last point breaks the stack. Creative players take no wear (upstream).
+fn wear_spool(host: &mut dyn ServerHost, player: u128, hand: Hand) {
+    let Some(player_ref) = host.player(player) else {
+        return;
+    };
+    if player_ref.has_infinite_materials(&*host) == Some(true) {
+        return;
+    }
+    let place = ItemPlace::PlayerHand { player, hand };
+    let _: Result<(), ()> = host.transaction(|host, tx| {
+        let Some(stack) = place.stack(host) else {
+            return Ok(());
+        };
+        let Some(max_damage) = host.max_damage(stack.item()) else {
+            return Ok(());
+        };
+        match spool_wear(stack.damage(), max_damage) {
+            SpoolWear::Unchanged => {}
+            SpoolWear::Damaged(damage) => {
+                place.edit(host, tx, |stack| stack.set_damage(damage));
+            }
+            SpoolWear::Broken => {
+                let resource = ItemResource::of(&stack);
+                place.extract(host, tx, &resource, 1);
+            }
+        }
+        Ok(())
+    });
+}
+
+/// `SlackInterpolator.getWireRaytraceHit`: raytrace the sagging wire between
+/// two posts and refuse the link when a collidable block is in the way. The
+/// two endpoint posts are excluded (upstream's selection context), so the
+/// first and last segments are trimmed to the posts' cells.
+fn link_interrupted(host: &mut dyn ServerHost, level: LevelRef, a: [i32; 3], b: [i32; 3]) -> bool {
+    let (lower, upper) = if a[1] < b[1] { (a, b) } else { (b, a) };
+    let points = slack_points(block_centre(lower), block_centre(upper));
+    for pair in points.windows(2) {
+        let mut from = pair[0];
+        let mut to = pair[1];
+        if in_cell(from, lower) {
+            from = lerp_point(from, to, exit_fraction(from, to, lower));
+        }
+        if in_cell(to, upper) {
+            let (start, end) = (pair[0], pair[1]);
+            to = lerp_point(start, end, enter_fraction(start, end, upper));
+        }
+        if from == to {
+            continue;
+        }
+        let hit = level.clip(&*host, from, to, ClipBlock::Collider, ClipFluid::None);
+        if hit.is_some_and(|hit| !hit.miss) {
+            return true;
+        }
+    }
+    false
+}
+
+/// The centre of a block, where upstream anchors the wire.
+fn block_centre(pos: [i32; 3]) -> [f64; 3] {
+    [
+        f64::from(pos[0]) + 0.5,
+        f64::from(pos[1]) + 0.5,
+        f64::from(pos[2]) + 0.5,
+    ]
+}
+
+/// A point `t` of the way from `from` to `to`.
+fn lerp_point(from: [f64; 3], to: [f64; 3], t: f64) -> [f64; 3] {
+    [
+        from[0] + (to[0] - from[0]) * t,
+        from[1] + (to[1] - from[1]) * t,
+        from[2] + (to[2] - from[2]) * t,
+    ]
 }
 
 /// A wooden-rod poke on a plate: one quarter turn clockwise. A gate plate
@@ -1324,6 +1734,197 @@ fn rotate_with_rod(host: &mut dyn ServerHost, click: &BlockClick<'_>, stack: &It
 }
 
 // ---------------------------------------------------------------------------
+// The wire item: a click adds a subwire to the wire beside the clicked block
+// ---------------------------------------------------------------------------
+
+/// The wire-family items (`WireBlockItem` upstream): the plain wire, the
+/// sixteen coloured cables and the bundled cable. A click with one of these on
+/// a sturdy face adds a subwire to the wire on the face's far side.
+struct WireItemPart;
+
+#[mod_api::horizon_part]
+impl ItemPart for WireItemPart {
+    fn use_on(&self, host: HostSide<'_>, event: &mut UseOnEvent<'_>) -> Option<InteractionResult> {
+        let HostSide::Server(host) = host else {
+            // The client predicts nothing: the subwire add is a server write
+            // and the ordinary placement path already does nothing there.
+            return None;
+        };
+        add_subwire_to_wire(host, event)
+    }
+
+    /// `AbstractWireBlock.setPlacedBy`'s materialisation half after an ordinary
+    /// block placement: the placed wire adds empty wire blocks to the air cells
+    /// that corner between two wires.
+    fn on_block_placed_by(&self, host: &mut dyn ServerHost, event: &mut OnBlockPlacedByEvent<'_>) {
+        let Some(placer) = event.placer else {
+            return;
+        };
+        let Some(player) = host.player(placer.uuid()) else {
+            return;
+        };
+        let Some(level) = player.level(&*host) else {
+            return;
+        };
+        let Some(dimension) = level.dimension().id(&*host) else {
+            return;
+        };
+        materialise_empty_wires(host, level, &dimension, event.pos, event.state);
+    }
+}
+
+/// `WireBlockItem.useOn`: when the clicked face is sturdy and the block on its
+/// far side is the same wire as the held item, with that subwire missing, set
+/// the subwire (keeping the wire's other subwires) and spend one item.
+fn add_subwire_to_wire(
+    host: &mut dyn ServerHost,
+    event: &mut UseOnEvent<'_>,
+) -> Option<InteractionResult> {
+    let clicked = dir_from_step(event.face)?;
+    let player = host.player(event.player)?;
+    let level = player.level(&*host)?;
+    let face = block_face(clicked);
+    let sturdy = level.block_face_sturdy(&*host, event.pos, face, SupportType::Full);
+    if sturdy != Some(true) {
+        return None;
+    }
+    // The wire the block item would be placed into: the clicked block itself is
+    // never replaceable here (a non-empty wire is not, and a sturdy face is not
+    // air), so it is the neighbour the clicked face points at.
+    let place_pos = offset(event.pos, clicked);
+    let existing = level.block_state(&*host, place_pos)?;
+    let view = host_view(host, existing)?;
+    // `existingPlacePosState.getBlock() == this.getBlock()`: the item is this
+    // wire family's block item, so the item id is the block id.
+    if view.name != event.stack.item().id(&*host) {
+        return None;
+    }
+    let attached = attached_of(&view)?;
+    let added = with_added_subwire(attached, clicked)?;
+    let new_state = with_attached(&*host, existing, added)?;
+    let dimension = level.dimension().id(&*host).unwrap_or_default();
+    if !write_state(host, level, &dimension, place_pos, existing, new_state) {
+        return None;
+    }
+    // The write's own `block_changed` is suppressed; queue the wire so its
+    // power solve sees the new subwire (upstream's `setPlacedBy` re-solves).
+    mark_wire(&dimension, place_pos);
+    // Upstream calls setPlacedBy on the updated state here too, so the corner
+    // cells around the wire are materialised.
+    materialise_empty_wires(host, level, &dimension, place_pos, new_state);
+    consume_one(host, player, event.hand);
+    Some(InteractionResult::Consume)
+}
+
+/// `ItemStack.shrink(1)` on the held stack (upstream skips it in creative).
+fn consume_one(host: &mut dyn ServerHost, player: PlayerRef, hand: Hand) {
+    if player.has_infinite_materials(&*host) == Some(true) {
+        return;
+    }
+    let slot = match hand {
+        Hand::Main => player
+            .selected_slot(&*host)
+            .and_then(|slot| u32::try_from(slot).ok()),
+        Hand::Off => Some(40),
+    };
+    let Some(slot) = slot else {
+        return;
+    };
+    let Some(stack) = player
+        .inventory_slots(&*host)
+        .and_then(|slots| slots.into_iter().find(|(at, _)| *at == slot))
+        .map(|(_, stack)| stack)
+    else {
+        return;
+    };
+    let count = stack.count();
+    if count <= 1 {
+        let _ = player.set_inventory_slot(host, slot, None);
+    } else {
+        let mut next = stack;
+        if next.set_count(count - 1).is_ok() {
+            let _ = player.update_inventory_slot(host, slot, next);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The wire's per-segment destruction: a left click clears one subwire
+// ---------------------------------------------------------------------------
+
+/// `MoreRed.onLeftClickBlock` + `AbstractWireBlock.destroyClickedSegment`: a left
+/// click on a wire-family block clears the clicked subwire and, in survival,
+/// drops one item; the dig itself is always cancelled, so a wire is removed
+/// subwire by subwire and never mined as a whole.
+///
+/// Upstream's server clears the face *opposite* the packet's, because More Red's
+/// client sends the opposite of the subwire it raytraced. This port has no client
+/// half and a Horizon client sends the face it aimed at, so the named face is the
+/// one cleared (recorded in `notes.md`).
+pub fn on_left_click_block(
+    host: &mut dyn ServerHost,
+    event: &mut mod_api::LeftClickBlockEvent,
+) -> Flow {
+    let Some(view) = host_view(host, event.state) else {
+        return Flow::Continue;
+    };
+    if !is_subwire_block(&view.name) {
+        return Flow::Continue;
+    }
+    // Upstream cancels the event for every wire block before its own checks.
+    let Some(attached) = attached_of(&view) else {
+        return Flow::Cancel;
+    };
+    let Some(player) = host.players().acting_player() else {
+        return Flow::Cancel;
+    };
+    // `ServerPlayer.blockActionRestricted` (an adventure player may not build).
+    if player.may_build(&*host) == Some(false) {
+        return Flow::Cancel;
+    }
+    let Some(level) = player.level(&*host) else {
+        return Flow::Cancel;
+    };
+    let Some(dimension) = level.dimension().id(&*host) else {
+        return Flow::Cancel;
+    };
+    let pos = event.pos;
+    let Some(face) = dir_from_step(event.face) else {
+        return Flow::Cancel;
+    };
+    let Some(next) = destroy_clicked_segment(attached, face) else {
+        return Flow::Cancel;
+    };
+    let Some(new) = with_attached(&*host, event.state, next) else {
+        return Flow::Cancel;
+    };
+    if write_state(host, level, dimension.as_str(), pos, event.state, new) {
+        // Upstream's `updateShapeCache`: the power solve re-reads the remaining
+        // subwires of the block.
+        mark_wire(dimension.as_str(), pos);
+        // `destroyClickedSegment`'s `dropItems`: the removed block's loot, one
+        // item for one subwire; a creative player passes false.
+        if player.has_infinite_materials(&*host) != Some(true) {
+            drop_one_segment(host, level, pos, event.state);
+        }
+    }
+    Flow::Cancel
+}
+
+/// The removed segment's one-item drop (upstream `Block.playerDestroy` on the
+/// state carrying only that subwire, whose table drops one wire). The wire has no
+/// tool requirement, so `canHarvestBlock` is always true for it.
+fn drop_one_segment(host: &mut dyn ServerHost, level: LevelRef, pos: [i32; 3], state: BlockState) {
+    let Some(item) = host.block_item(state.block()) else {
+        return;
+    };
+    let Some(stack) = ItemStack::new(item, 1) else {
+        return;
+    };
+    let _ = level.pop_resource(host, pos, stack);
+}
+
+// ---------------------------------------------------------------------------
 // Posts: links, supply, solve
 // ---------------------------------------------------------------------------
 
@@ -1351,7 +1952,7 @@ fn link_posts(
         let Some(state) = block_state(host, level, from) else {
             continue;
         };
-        if host_view(host, state).is_none_or(|view| post_of(&view).is_none()) {
+        if host_view(host, state).is_none_or(|view| post_family(&view).is_none()) {
             continue;
         }
         let mut links = post_links_at(host, level, dimension, from);
@@ -1420,6 +2021,64 @@ fn post_supply(
     (neighbour_power, linked, peers)
 }
 
+/// A bundled post's supplies: the channel power of every bundled cable on a
+/// face perpendicular to its attachment (stepped down once, the relay plate's
+/// upstream neighbour rule), and the stored power of every loaded linked
+/// bundled post. Stale links to a non-post are pruned from the block entity.
+fn bundled_post_supply(
+    host: &mut dyn ServerHost,
+    level: LevelRef,
+    dimension: &str,
+    pos: [i32; 3],
+    post_now: &BundledPost,
+) -> (ChannelPower, Vec<ChannelPower>, Vec<[i32; 3]>) {
+    let mut neighbour = ChannelPower::NONE;
+    for face in perpendicular(post_now.attachment) {
+        let neighbour_pos = offset(pos, face);
+        let Some(neighbour_state) = block_state(host, level, neighbour_pos) else {
+            continue;
+        };
+        let Some(view) = host_view(host, neighbour_state) else {
+            continue;
+        };
+        let Some(attached) = cable_attached_of(&view) else {
+            continue;
+        };
+        let power = cable_power_at(host, level, dimension, neighbour_pos);
+        let answer = cable_channel_power(power, attached, face.opposite(), post_now.attachment);
+        for channel in Channel::ALL {
+            let seed = plate_seed(answer.get(channel));
+            if seed > neighbour.get(channel) {
+                neighbour.set(channel, seed);
+            }
+        }
+    }
+    let links = post_links_at(host, level, dimension, pos);
+    let mut linked = Vec::new();
+    let mut stale = Vec::new();
+    for peer in links.absolute(pos) {
+        match block_state(host, level, peer) {
+            // An unloaded chunk is not a broken link; keep it.
+            None => continue,
+            Some(peer_state) => match host_view(host, peer_state) {
+                Some(peer_view) if bundled_post_of(&peer_view).is_some() => {
+                    linked.push(bundled_power_at(host, level, dimension, peer));
+                }
+                _ => stale.push([peer[0] - pos[0], peer[1] - pos[1], peer[2] - pos[2]]),
+            },
+        }
+    }
+    let peers: Vec<[i32; 3]> = links.absolute(pos).collect();
+    if !stale.is_empty() {
+        let mut remaining = links;
+        for offset in stale {
+            remaining.remove(offset);
+        }
+        write_post_links(host, level, dimension, pos, &remaining);
+    }
+    (neighbour, linked, peers)
+}
+
 /// Recompute the queued wire posts and every post a changed link reaches, in
 /// one tick.
 fn solve_posts(host: &mut dyn ServerHost, level: LevelRef, dimension: &str) {
@@ -1453,22 +2112,56 @@ fn solve_posts(host: &mut dyn ServerHost, level: LevelRef, dimension: &str) {
         let Some(state) = block_state(host, level, pos) else {
             continue;
         };
-        let Some(post_now) = host_view(host, state).as_ref().and_then(post_of) else {
+        let Some(view) = host_view(host, state) else {
             continue;
         };
-        let (neighbour_power, linked, links) = post_supply(host, level, dimension, pos, &post_now);
-        let next = post_power(neighbour_power, &linked);
-        if next == post_now.power {
-            continue;
-        }
-        let Some(new) = with_power(host, state, next) else {
-            continue;
-        };
-        if !write_state(host, level, dimension, pos, state, new) {
-            continue;
-        }
-        for peer in links {
-            queue.push_back(peer);
+        if let Some(post_now) = post_of(&view) {
+            let (neighbour_power, linked, links) =
+                post_supply(host, level, dimension, pos, &post_now);
+            let next = post_power(neighbour_power, &linked);
+            if next == post_now.power {
+                continue;
+            }
+            let Some(new) = with_power(host, state, next) else {
+                continue;
+            };
+            if !write_state(host, level, dimension, pos, state, new) {
+                continue;
+            }
+            for peer in links {
+                queue.push_back(peer);
+            }
+        } else if let Some(bundled) = bundled_post_of(&view) {
+            let (neighbour, linked, links) =
+                bundled_post_supply(host, level, dimension, pos, &bundled);
+            let next = bundled_post_power(neighbour, &linked);
+            if next == bundled_power_at(host, level, dimension, pos) {
+                continue;
+            }
+            if !write_bundled_power(host, level, dimension, pos, next) {
+                continue;
+            }
+            let _ = level.update_neighbors(host, pos, state, NeighbourUpdate::Neighbours);
+            host.block_entity_sync(pos);
+            // A relay beside the post answers its channel to a vanilla reader
+            // (a lamp): the reader re-reads only on a neighbour update.
+            for face in Dir::ALL {
+                let neighbour_pos = offset(pos, face);
+                let Some(neighbour_state) = block_state(host, level, neighbour_pos) else {
+                    continue;
+                };
+                if host_view(host, neighbour_state).is_some_and(|view| relay_of(&view).is_some()) {
+                    let _ = level.update_neighbors(
+                        host,
+                        neighbour_pos,
+                        state,
+                        NeighbourUpdate::Neighbours,
+                    );
+                }
+            }
+            for peer in links {
+                queue.push_back(peer);
+            }
         }
     }
 }
@@ -1594,6 +2287,155 @@ fn prune_subwires(
         new
     } else {
         state
+    }
+}
+
+/// `AbstractWireBlock.setPlacedBy` -> `addEmptyWireToAir`: materialise an empty
+/// wire block in each adjacent air cell where a perpendicular subwire of the
+/// placed wire corners with a diagonal wire of the same block attached back
+/// toward the air. `state` is the placed wire's final state.
+fn materialise_empty_wires(
+    host: &mut dyn ServerHost,
+    level: LevelRef,
+    dimension: &str,
+    pos: [i32; 3],
+    state: BlockState,
+) {
+    let Some(view) = host_view(host, state) else {
+        return;
+    };
+    let Some(attached) = attached_of(&view) else {
+        return;
+    };
+    if attached.is_empty() {
+        return;
+    }
+    for air_dir in Dir::ALL {
+        let air_pos = offset(pos, air_dir);
+        let Some(air_state) = block_state(host, level, air_pos) else {
+            continue;
+        };
+        let Some(air_view) = host_view(host, air_state) else {
+            continue;
+        };
+        if !is_air_name(&air_view.name) {
+            continue;
+        }
+        let materialise = {
+            let diagonal = |face: Dir| -> Option<Attached> {
+                let diagonal_state = block_state(host, level, offset(air_pos, face))?;
+                let diagonal_view = host_view(host, diagonal_state)?;
+                if diagonal_view.name != view.name {
+                    return None;
+                }
+                attached_of(&diagonal_view)
+            };
+            materialises_empty_wire(attached, air_dir, diagonal)
+        };
+        if !materialise {
+            continue;
+        }
+        let updates: Vec<(&str, &str)> = Dir::ALL
+            .into_iter()
+            .map(|face| (dir_name(face), bool_text(false)))
+            .chain(std::iter::once(("axis", "y")))
+            .collect();
+        let Some(empty) = host.block_state_id(&view.text_with(&updates)) else {
+            continue;
+        };
+        let _ = level.set_block(
+            host,
+            air_pos,
+            empty,
+            BlockUpdateFlags::NEIGHBORS | BlockUpdateFlags::CLIENTS,
+        );
+        // Upstream's fresh empty block is not told of its own creation, so a
+        // cell with no edge would stay (invisibly) until some later neighbour
+        // change. The port's empty wire has a slab shape, so it checks the
+        // cell at the tick instead and removes it when no edge remains.
+        mark_empty_wire(dimension, air_pos);
+    }
+}
+
+/// `AbstractWireBlock.getEdgeFlags != 0`: whether an edge between two
+/// neighbouring wires still renders through the empty wire at `pos`.
+fn empty_wire_has_edge(host: &dyn ServerHost, level: LevelRef, pos: [i32; 3], name: &str) -> bool {
+    empty_wire_kept(|face| {
+        let neighbour_state = level.block_state(host, offset(pos, face))?;
+        let neighbour_view = host_view(host, neighbour_state)?;
+        if neighbour_view.name != name {
+            return None;
+        }
+        attached_of(&neighbour_view)
+    })
+}
+
+/// Remove the queued empty wire blocks that no longer render an edge
+/// (`AbstractWireBlock.onRemove`/`neighborChanged`: an empty wire with no edge
+/// is set to air).
+fn apply_empty_wires(host: &mut dyn ServerHost, level: LevelRef, dimension: &str) {
+    let ready: Vec<[i32; 3]> = with_state(|state| {
+        let ready: Vec<(String, [i32; 3])> = state
+            .empty_wires
+            .iter()
+            .filter(|(dim, _)| dim == dimension)
+            .cloned()
+            .collect();
+        for key in &ready {
+            state.empty_wires.remove(key);
+        }
+        ready.into_iter().map(|(_, pos)| pos).collect()
+    });
+    for pos in ready {
+        let Some(state) = block_state(host, level, pos) else {
+            continue;
+        };
+        let Some(view) = host_view(host, state) else {
+            continue;
+        };
+        let Some(attached) = attached_of(&view) else {
+            continue;
+        };
+        if !attached.is_empty() {
+            continue;
+        }
+        if empty_wire_has_edge(host, level, pos, &view.name) {
+            continue;
+        }
+        let Some(air) = host.block_state_id("minecraft:air") else {
+            continue;
+        };
+        let _ = level.set_block(
+            host,
+            pos,
+            air,
+            BlockUpdateFlags::NEIGHBORS | BlockUpdateFlags::CLIENTS,
+        );
+    }
+}
+
+/// `AbstractWireBlock.neighborChanged`: a wire beside a cell that just became
+/// air re-runs `addEmptyWireToAir` for it. The shape update only queues the wire
+/// (its level is read-only); the write happens here, after the solve has pruned
+/// subwires, like vanilla's updateShape-then-neighborChanged order.
+fn apply_materialise(host: &mut dyn ServerHost, level: LevelRef, dimension: &str) {
+    let ready: Vec<[i32; 3]> = with_state(|state| {
+        let ready: Vec<(String, [i32; 3])> = state
+            .materialise
+            .iter()
+            .filter(|(dim, _)| dim == dimension)
+            .cloned()
+            .collect();
+        for key in &ready {
+            state.materialise.remove(key);
+        }
+        ready.into_iter().map(|(_, pos)| pos).collect()
+    });
+    for pos in ready {
+        let Some(state) = block_state(host, level, pos) else {
+            continue;
+        };
+        materialise_empty_wires(host, level, dimension, pos, state);
     }
 }
 
@@ -1827,17 +2669,27 @@ fn relay_output_level(
         let Some(view) = level_view(level, state) else {
             continue;
         };
-        let Some(attached) = cable_attached_of(&view) else {
-            continue;
-        };
-        let power = with_state(|cache| {
-            cache
-                .cable_power
-                .get(&key_of(dimension, neighbour_pos))
-                .copied()
-        })
-        .unwrap_or(CablePower::NONE);
-        signal = signal.max(relay_signal(power, attached, channel));
+        if let Some(attached) = cable_attached_of(&view) {
+            let power = with_state(|cache| {
+                cache
+                    .cable_power
+                    .get(&key_of(dimension, neighbour_pos))
+                    .copied()
+            })
+            .unwrap_or(CablePower::NONE);
+            signal = signal.max(relay_signal(power, attached, channel));
+        } else if bundled_post_of(&view).is_some() {
+            // A bundled post's stored channel power, offered to the reader on
+            // the same channel (upstream's `getPowerOnChannel` capability).
+            let power = with_state(|cache| {
+                cache
+                    .bundled_power
+                    .get(&key_of(dimension, neighbour_pos))
+                    .copied()
+            })
+            .unwrap_or(ChannelPower::NONE);
+            signal = signal.max(power_signal(power.get(channel)));
+        }
     }
     signal
 }
@@ -1911,6 +2763,9 @@ fn solve_cables(host: &mut dyn ServerHost, level: LevelRef, dimension: &str) {
                 mark(dimension, neighbour_pos, false);
             } else if bitwise_of(&neighbour_view).is_some() {
                 mark_bitwise(dimension, neighbour_pos);
+            } else if bundled_post_of(&neighbour_view).is_some() {
+                // The post reads this cable's channel power.
+                mark_post(dimension, neighbour_pos);
             }
         }
         for relay_pos in relays {
@@ -2001,6 +2856,62 @@ fn apply_bitwise(host: &mut dyn ServerHost, level: LevelRef, dimension: &str) {
 }
 
 /// Apply the queued plates for this dimension.
+/// The hexidecrubrometer's displayed power: upstream reads its input side on place
+/// and on every neighbour change and writes the strongest signal into `power`.
+/// The read is the engine's directional `getSignal` plus the strong answer, with
+/// upstream's redstone-wire special case (a wire's own `power`, which it reads
+/// even above the display where `getSignal` answers 0).
+fn apply_hexes(host: &mut dyn ServerHost, level: LevelRef, dimension: &str) {
+    let queued: Vec<[i32; 3]> = with_state(|state| {
+        let queued: Vec<[i32; 3]> = state
+            .hexes
+            .iter()
+            .filter(|(dim, _)| dim == dimension)
+            .map(|(_, pos)| *pos)
+            .collect();
+        state.hexes.retain(|(dim, _)| dim != dimension);
+        queued
+    });
+    for pos in queued {
+        let Some(state) = block_state(host, level, pos) else {
+            continue;
+        };
+        let Some(view) = host_view(host, state) else {
+            continue;
+        };
+        let Some(hex) = hex_of(&view) else {
+            continue;
+        };
+        let reading = hex_reading_direction(hex.face, hex.facing);
+        let neighbour = offset(pos, reading);
+        // `&*host` is the shared host reference `LevelRef::signal` takes, the
+        // same shape `signal_toward` passes.
+        let canonical = level
+            .signal(&*host, neighbour, from_dir(reading))
+            .unwrap_or(0);
+        let analog = level
+            .direct_signal(&*host, neighbour, from_dir(reading))
+            .unwrap_or(0);
+        let wire = match block_state(host, level, neighbour) {
+            Some(state) => match host_view(host, state) {
+                Some(view) if view.name == "minecraft:redstone_wire" => view
+                    .property("power")
+                    .and_then(|power| power.parse::<u8>().ok()),
+                _ => None,
+            },
+            None => None,
+        };
+        let power = hex_power(canonical, analog, wire);
+        if power == hex.power {
+            continue;
+        }
+        let Some(new) = state_with_host(host, state, &[("power", &power.to_string())]) else {
+            continue;
+        };
+        write_state(host, level, dimension, pos, state, new);
+    }
+}
+
 fn apply_plates(host: &mut dyn ServerHost, level: LevelRef, dimension: &str) {
     let batch: Vec<([i32; 3], bool)> = {
         let ready: Vec<(String, [i32; 3])> = with_state(|state| {
@@ -2040,7 +2951,9 @@ fn apply_plates(host: &mut dyn ServerHost, level: LevelRef, dimension: &str) {
         }
         // Upstream schedules its one-tick update only when the *input state*
         // changed (`neighborChanged`), and the tick then moves the stored bit.
-        let (inputs, powered, clear_in) = match plate.gate {
+        // The clear is scheduled from `neighbor_changed`, where the level's
+        // ticks host is in hand; this pass only stores the bits.
+        let (inputs, powered, _) = match plate.gate {
             Gate::Pulse => {
                 let stored_b = plate.inputs[Side::B.index()];
                 let world_b = inputs[Side::B.index()];
@@ -2069,71 +2982,63 @@ fn apply_plates(host: &mut dyn ServerHost, level: LevelRef, dimension: &str) {
         let Some(new) = with_inputs(host, current, plate.gate, inputs, powered) else {
             continue;
         };
-        if write_state(host, level, dimension, pos, current, new)
-            && let Some(ticks) = clear_in
-        {
-            with_state(|state| {
-                if state.clearing.len() < MAX_DIRTY {
-                    // Upstream's `willTickThisTick` guard: an already scheduled
-                    // clear keeps its due tick, so a second edge cannot extend it.
-                    state
-                        .clearing
-                        .entry((dimension.to_owned(), pos))
-                        .or_insert(ticks);
-                }
-            });
+        if !write_state(host, level, dimension, pos, current, new) {
+            continue;
         }
     }
 }
 
-/// Clear the pulse outputs whose two-tick timer is due, before this tick's dirty
-/// batch runs. Upstream's `PulseGateBlock.tick` only drops `powered`.
-fn clear_due_pulses(host: &mut dyn ServerHost, level: LevelRef, dimension: &str) {
-    let due: Vec<[i32; 3]> = {
-        let ready: Vec<(String, [i32; 3])> = with_state(|state| {
-            let ready: Vec<(String, [i32; 3])> = state
-                .clearing
-                .keys()
-                .filter(|(dim, _)| dim == dimension)
-                .cloned()
-                .collect();
-            ready
-        });
-        let mut due = Vec::with_capacity(ready.len());
-        for key in ready {
-            let decision = with_state(|state| {
-                let remaining = state.clearing.get(&key).copied()?;
-                match pulse_tick(remaining) {
-                    PulseTick::Waiting(left) => {
-                        state.clearing.insert(key.clone(), left);
-                        None
-                    }
-                    PulseTick::Cleared => {
-                        state.clearing.remove(&key);
-                        Some(key.1)
-                    }
-                }
-            });
-            if let Some(pos) = decision {
-                due.push(pos);
-            }
-        }
-        due
+/// The world's bit on a plate's B input side, read in `neighbor_changed` where
+/// the host is a level ticks host: a plate of this port answers from its own
+/// stored state (the engine's directional query disagrees for plates, as
+/// [`signal_toward`] records), every other block through the engine's own
+/// `getSignal`.
+fn world_input_b(level: &dyn LevelTicksHost, pos: [i32; 3], plate: Plate) -> bool {
+    let dir = input_direction(plate.attachment, plate.rotation, Side::B);
+    let neighbour_pos = offset(pos, dir);
+    let Some(state) = level.block_state(neighbour_pos) else {
+        return false;
     };
-    for pos in due {
-        let Some(current) = block_state(host, level, pos) else {
-            continue;
+    if let Some(text) = level.state_string(state)
+        && let Some(source) = plate_of(&parse_view(&text))
+    {
+        return source.gate.signal_with_powered(
+            source.inputs,
+            source.powered,
+            source.attachment,
+            source.rotation,
+            dir.opposite(),
+        ) > 0;
+    }
+    level.signal(neighbour_pos, from_dir(dir)) > 0
+}
+
+/// The pulse gate's due clear: upstream's `PulseGateBlock.tick` runs as a block
+/// tick, which the level saves with its chunk, so a clear still pending when
+/// the chunk unloaded runs on the next load instead of being lost.
+struct PulseClearPart;
+
+#[mod_api::horizon_part]
+impl BlockPart for PulseClearPart {
+    fn tick_block(&self, level: &mut dyn LevelWriteHost, event: &mut TickBlockEvent) -> Flow {
+        let pos = [event.pos.x, event.pos.y, event.pos.z];
+        let Some(text) = level.state_string(event.state) else {
+            return Flow::Continue;
         };
-        let Some(plate) = host_view(host, current).as_ref().and_then(plate_of) else {
-            continue;
-        };
-        if plate.gate != Gate::Pulse || !plate.powered {
-            continue;
+        if plate_of(&parse_view(&text))
+            .is_none_or(|plate| plate.gate != Gate::Pulse || !plate.powered)
+        {
+            return Flow::Continue;
         }
-        let Some(new) = with_inputs(host, current, Gate::Pulse, plate.inputs, false) else {
-            continue;
-        };
-        write_state(host, level, dimension, pos, current, new);
+        if level.set_block_property(
+            pos,
+            "powered",
+            "false",
+            (BlockUpdateFlags::NEIGHBORS | BlockUpdateFlags::CLIENTS).bits(),
+        ) {
+            return Flow::Cancel;
+        }
+        Flow::Continue
     }
 }
 
@@ -2161,6 +3066,8 @@ pub fn on_block_changed(level: &dyn LevelHost, event: &mut mod_api::BlockChanged
         with_state(|state| {
             state.relays.insert(key);
         });
+    } else if hex_of(&view).is_some() {
+        mark_hex(dimension, pos);
     } else if plate_of(&view).is_some() {
         mark(dimension, pos, true);
     } else if bitwise_of(&view).is_some() {
@@ -2168,7 +3075,7 @@ pub fn on_block_changed(level: &dyn LevelHost, event: &mut mod_api::BlockChanged
         // A fresh plate starts at zero power; its first evaluation may seed a
         // cable, so the cables beside it are solved once it has run.
         mark_cables_near_cached(dimension, pos);
-    } else if post_of(&view).is_some() {
+    } else if post_of(&view).is_some() || bundled_post_of(&view).is_some() {
         mark_post(dimension, pos);
     } else {
         // A removed post keeps its saved links in the cache until now; tell its peers, then
@@ -2219,12 +3126,14 @@ pub fn on_level_tick_post(host: &mut dyn ServerHost, level: LevelRef) {
     for pos in relays {
         mark_cables_around(host, level, dimension, pos);
     }
-    clear_due_pulses(host, level, dimension);
+    apply_empty_wires(host, level, dimension);
     solve_posts(host, level, dimension);
     solve_wires(host, level, dimension);
+    apply_materialise(host, level, dimension);
     solve_cables(host, level, dimension);
     apply_bitwise(host, level, dimension);
     apply_plates(host, level, dimension);
+    apply_hexes(host, level, dimension);
 }
 
 /// A broken wire or cable drops one item per attached subwire, and nothing when
@@ -2273,13 +3182,19 @@ fn evict_node(state: &mut State, key: &(String, [i32; 3])) {
     state.cable_power.remove(key);
     state.bitwise_power.remove(key);
     state.post_links.remove(key);
+    state.bundled_power.remove(key);
+    state.soldering_openers.remove(&key.1);
+    state.soldering_shown.remove(key);
+    state.soldering_selected.remove(key);
     state.dirty.remove(key);
     state.bitwise.remove(key);
     state.wires.remove(key);
     state.wires_prune.remove(key);
+    state.empty_wires.remove(key);
+    state.materialise.remove(key);
     state.cables.remove(key);
     state.placed.remove(key);
-    state.clearing.remove(key);
+    state.hexes.remove(key);
     state.posts.remove(key);
     state.relays.remove(key);
 }
@@ -2293,16 +3208,24 @@ fn evict_chunk(state: &mut State, dimension: &str, chunk: [i32; 2]) {
     state.bitwise.retain(|key| !stale(key));
     state.wires.retain(|key| !stale(key));
     state.wires_prune.retain(|key| !stale(key));
+    state.empty_wires.retain(|key| !stale(key));
+    state.materialise.retain(|key| !stale(key));
     state.cables.retain(|key| !stale(key));
     state.placed.retain(|key| !stale(key));
+    state.hexes.retain(|key| !stale(key));
     state.writing.retain(|key| !stale(key));
     state.posts.retain(|key| !stale(key));
     state.relays.retain(|key| !stale(key));
-    state.clearing.retain(|key, _| !stale(key));
     state.wire_power.retain(|key, _| !stale(key));
     state.cable_power.retain(|key, _| !stale(key));
     state.bitwise_power.retain(|key, _| !stale(key));
     state.post_links.retain(|key, _| !stale(key));
+    state.bundled_power.retain(|key, _| !stale(key));
+    state
+        .soldering_openers
+        .retain(|pos, (dim, _)| !(dim.as_str() == dimension && in_chunk(*pos, chunk)));
+    state.soldering_shown.retain(|key, _| !stale(key));
+    state.soldering_selected.retain(|key, _| !stale(key));
 }
 
 /// A chunk of a dimension unloaded: forget what this port cached for its positions.
@@ -2518,6 +3441,65 @@ impl BlockEntityPart for PostEntityPart {
     }
 }
 
+/// The bundled cable post's block entity (`BundledCablePostBlockEntity`):
+/// sixteen channel powers beside the inherited `connections`.
+struct BundledPostEntityPart;
+
+#[mod_api::horizon_part]
+impl BlockPart for BundledPostEntityPart {}
+
+#[mod_api::horizon_part]
+impl BlockEntityPart for BundledPostEntityPart {
+    fn block_entity(
+        &self,
+        _: mod_api::LevelSide,
+        _: &mut BlockEntityEvent<'_>,
+    ) -> Option<Compound> {
+        Some(encode_bundled_post(
+            ChannelPower::NONE,
+            &PostLinks::default(),
+        ))
+    }
+
+    fn block_entity_on_load(&self, host: HostSide<'_>, event: &mut BlockEntityOnLoadEvent) {
+        let HostSide::Server(host) = host else {
+            return;
+        };
+        if BUNDLED_POST_TYPE.get() != Some(&event.id) {
+            return;
+        }
+        let Some(level) = event.entity.level(&*host) else {
+            return;
+        };
+        let Some(dimension) = level.dimension().id(&*host) else {
+            return;
+        };
+        let Some(pos) = event.entity.position(&*host) else {
+            return;
+        };
+        let Some(data) = event.entity.data(&*host) else {
+            return;
+        };
+        with_state(|state| {
+            let key = key_of(&dimension, pos);
+            state
+                .bundled_power
+                .insert(key.clone(), decode_channel_power(&data));
+            state.post_links.insert(key, decode_post_links(&data));
+        });
+    }
+
+    fn block_entity_update_tag(
+        &self,
+        event: &mut BlockEntityUpdateTagEvent<'_>,
+    ) -> Option<Compound> {
+        Some(encode_bundled_post(
+            decode_channel_power(&event.entity.nbt),
+            &decode_post_links(&event.entity.nbt),
+        ))
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Registration
 // ---------------------------------------------------------------------------
@@ -2559,10 +3541,10 @@ fn wire_ids() -> Vec<&'static str> {
 /// Every block of this port that answers a redstone signal, queues work on a neighbour
 /// change and takes its shape from the click: the thirteen gate plates, the six bitwise
 /// plates, the plain wire, the **sixteen coloured network cables** (separate content blocks,
-/// one per dye, so each needs its own `block_part`), the bundled cable, its relay plate and
-/// the three posts. A block missing here never hears `neighbor_changed` and never answers
-/// `block_signal` — the 0.2.0 registration dropped the coloured cables, and the e2e's
-/// coloured-cable phase is what caught it.
+/// one per dye, so each needs its own `block_part`), the bundled cable, its relay plate, the
+/// three posts and the hexidecrubrometer. A block missing here never hears `neighbor_changed`
+/// and never answers `block_signal` — the 0.2.0 registration dropped the coloured cables, and
+/// the e2e's coloured-cable phase is what caught it.
 fn signal_block_ids() -> Vec<&'static str> {
     let mut ids: Vec<&'static str> = GATE_IDS.to_vec();
     ids.extend(BITWISE_IDS);
@@ -2572,11 +3554,13 @@ fn signal_block_ids() -> Vec<&'static str> {
         "morered:redwire_post",
         "morered:redwire_post_plate",
         "morered:redwire_post_relay_plate",
+        BUNDLED_POST_BLOCK,
+        HEX_BLOCK,
     ]);
     ids
 }
 
-/// Declare the four block entity types, attach each Part, and give every block
+/// Declare the block entity types, attach each Part, and give every block
 /// the signal/shape behaviour. Called once from `Hooks::register`.
 pub fn register(r: &mut dyn Registrar) {
     let wire_type = r.block_entity_type("wire").blocks(&wire_ids()).build();
@@ -2608,6 +3592,36 @@ pub fn register(r: &mut dyn Registrar) {
     let _ = POST_TYPE.set(post_type);
     let _ = r.block_entity_part(&post_type, PostEntityPart);
 
+    let bundled_post_type = r
+        .block_entity_type("bundled_cable_post")
+        .blocks(&[BUNDLED_POST_BLOCK])
+        .build();
+    let _ = BUNDLED_POST_TYPE.set(bundled_post_type);
+    let _ = r.block_entity_part(&bundled_post_type, BundledPostEntityPart);
+
+    // The soldering table: its own block entity (one container slot, the menu's
+    // result), the menu type its content declares, and the recipe type the port
+    // reads itself (`register_raw_recipe_serializer` keeps the file JSON).
+    r.register_recipe_type(SOLDERING_RECIPE_TYPE);
+    r.register_raw_recipe_serializer(SOLDERING_RECIPE_TYPE, SOLDERING_RECIPE_TYPE);
+    let soldering_type = r
+        .block_entity_type("soldering_table")
+        .blocks(&["soldering_table"])
+        .build();
+    let _ = r.block_entity_part(&soldering_type, SolderingEntityPart);
+    let table = r.block_key(SOLDERING_TABLE_BLOCK);
+    let _ = SOLDERING_ITEM.set(r.item_key(SOLDERING_TABLE_BLOCK));
+    r.block_container(
+        &table,
+        ModContainer {
+            slots: 1,
+            menu: Some(SOLDERING_MENU.to_string()),
+            ..Default::default()
+        },
+    );
+    r.block_part(table, SolderingUsePart);
+    r.menu_part(SOLDERING_MENU, SolderingMenuPart);
+
     for id in GATE_IDS.into_iter().chain(BITWISE_IDS) {
         let key = r.block_key(id);
         r.block_part(key, RedstonePart);
@@ -2628,15 +3642,643 @@ pub fn register(r: &mut dyn Registrar) {
         "morered:redwire_post",
         "morered:redwire_post_plate",
         "morered:redwire_post_relay_plate",
+        BUNDLED_POST_BLOCK,
     ] {
         let key = r.block_key(id);
         r.block_part(key, ClickPart);
+    }
+    // The pulse gate's clear also runs as a block tick, saved with its chunk.
+    let pulse = r.block_key("morered:pulse_gate");
+    r.block_part(pulse, PulseClearPart);
+
+    // The wire-family items are `WireBlockItem` upstream: a click with one on a
+    // sturdy face adds a subwire to the wire beside it instead of placing a block.
+    for id in [WIRE_BLOCK, CABLE_BLOCK]
+        .into_iter()
+        .chain(CableColor::ALL.into_iter().map(CableColor::id))
+    {
+        let item = r.item_key(id);
+        r.item_part(item, WireItemPart);
     }
 }
 
 // ---------------------------------------------------------------------------
 // Tests of the pure glue (state text and saved-compound codecs)
 // ---------------------------------------------------------------------------
+
+// ---------------------------------------------------------------------------
+// The soldering table
+// ---------------------------------------------------------------------------
+
+/// An inventory item the soldering matcher can consume: its id and key.
+type Carried = (String, mod_api::ItemKey);
+
+/// One `morered:soldering` recipe as the table uses it: the pure matching rule
+/// and the result stack its slot shows.
+#[derive(Clone)]
+struct TableRecipe {
+    model: SolderingRecipe,
+    result: ItemStack,
+}
+
+/// The carried `morered:soldering` recipes, read from the recipe table.
+/// `carried` is the inventory's items, which a tag ingredient is resolved
+/// against (only those can ever be consumed).
+fn soldering_recipes(host: &dyn Host, carried: &[Carried]) -> Vec<TableRecipe> {
+    let mut recipes = Vec::new();
+    for recipe in host.recipes_of_type(SOLDERING_RECIPE_TYPE).iter() {
+        if let Some(table) = table_recipe(host, recipe, carried) {
+            recipes.push(table);
+        }
+    }
+    recipes
+}
+
+/// One recipe file as the table reads it: its ingredients resolved to their
+/// accepted item sets (a tag expanded by the host) and its result stack.
+fn table_recipe(host: &dyn Host, recipe: &Recipe, carried: &[Carried]) -> Option<TableRecipe> {
+    let json = &recipe.json;
+    let result = host
+        .recipe_result(&json.get("result")?.to_string())
+        .ok()??;
+    let entries = json.get("ingredients")?.as_array()?;
+    let mut ingredients = Vec::new();
+    for entry in entries {
+        let (count, value) = ingredient_value(entry);
+        let items = accepted_items(host, &value, carried);
+        ingredients.push(SolderingIngredient { items, count });
+    }
+    Some(TableRecipe {
+        model: SolderingRecipe {
+            result: result.item().id(host),
+            result_count: result.count(),
+            ingredients,
+        },
+        result,
+    })
+}
+
+/// The inventory item ids an ingredient value accepts: an item id, a
+/// `#tag` (resolved through the host's tag table), a list, or the jar's
+/// `{"item"|"tag": …}` object.
+fn accepted_items(host: &dyn Host, value: &Value, carried: &[Carried]) -> BTreeSet<String> {
+    match value {
+        Value::Array(list) => list
+            .iter()
+            .flat_map(|entry| accepted_items(host, entry, carried))
+            .collect(),
+        Value::Object(map) => {
+            if let Some(tag) = map.get("tag").and_then(Value::as_str) {
+                return tag_members(host, tag, carried);
+            }
+            match map.get("item").and_then(Value::as_str) {
+                Some(item) => one_item(item),
+                None => BTreeSet::new(),
+            }
+        }
+        Value::String(text) => match text.strip_prefix('#') {
+            Some(tag) => tag_members(host, tag, carried),
+            None => one_item(text),
+        },
+        _ => BTreeSet::new(),
+    }
+}
+
+/// One item id, bare ids read as `minecraft:` (as vanilla reads them).
+fn one_item(item: &str) -> BTreeSet<String> {
+    let id = if item.contains(':') {
+        item.to_string()
+    } else {
+        format!("minecraft:{item}")
+    };
+    BTreeSet::from([id])
+}
+
+/// The carried items a `tag` names, through the host's tag table.
+fn tag_members(host: &dyn Host, tag: &str, carried: &[Carried]) -> BTreeSet<String> {
+    let Ok(identifier) = mod_api::Identifier::parse(tag) else {
+        return BTreeSet::new();
+    };
+    let Some(key) = host.tags().key(&identifier) else {
+        return BTreeSet::new();
+    };
+    carried
+        .iter()
+        .filter(|(_, item)| host.tags().is_in_tag(*item, key).unwrap_or(false))
+        .map(|(id, _)| id.clone())
+        .collect()
+}
+
+/// The item key of an id, or None when this world has no such item.
+fn item_of(host: &dyn Host, id: &str) -> Option<mod_api::ItemKey> {
+    let identifier = mod_api::Identifier::parse(id).ok()?;
+    host.item_key(&identifier)
+}
+
+/// The main inventory's items by id and key.
+fn carried_inventory(host: &dyn Host, inventory: &[ItemStack]) -> Vec<Carried> {
+    let mut carried = Vec::new();
+    for stack in inventory {
+        carried.push((stack.item().id(host), stack.item()));
+    }
+    carried
+}
+
+/// The player's inventory slots by id and key.
+fn carried_slots(host: &dyn Host, slots: &[(u32, ItemStack)]) -> Vec<Carried> {
+    let mut carried = Vec::new();
+    for (_, stack) in slots {
+        carried.push((stack.item().id(host), stack.item()));
+    }
+    carried
+}
+
+/// The count and the ingredient value of one `ingredients` entry: the jar's
+/// 1.21.1 `SizedIngredient` shape is `{"count": N, "tag"|"item": …}`, so the
+/// count is split off and the rest read as an ingredient.
+fn ingredient_value(entry: &Value) -> (u32, Value) {
+    let Value::Object(map) = entry else {
+        return (1, entry.clone());
+    };
+    let count = u32::try_from(map.get("count").and_then(Value::as_u64).unwrap_or(1)).unwrap_or(1);
+    let mut value = map.clone();
+    value.remove("count");
+    (count, Value::Object(value))
+}
+
+/// The main inventory as sparse matching stacks (menu-index numbering).
+fn inventory_stacks(host: &dyn Host, inventory: &[ItemStack]) -> Vec<InventoryStack> {
+    let mut stacks = Vec::new();
+    for (slot, stack) in inventory.iter().enumerate() {
+        stacks.push(InventoryStack {
+            slot,
+            item: stack.item().id(host),
+            count: stack.count(),
+        });
+    }
+    stacks
+}
+
+/// The player's inventory slots as sparse matching stacks (Inventory numbering).
+fn inventory_slot_stacks(host: &dyn Host, slots: &[(u32, ItemStack)]) -> Vec<InventoryStack> {
+    let mut stacks = Vec::new();
+    for (slot, stack) in slots {
+        stacks.push(InventoryStack {
+            slot: *slot as usize,
+            item: stack.item().id(host),
+            count: stack.count(),
+        });
+    }
+    stacks
+}
+
+/// Whether two slot contents are the same displayed stack.
+fn same_stack(host: &dyn Host, left: Option<&ItemStack>, right: Option<&ItemStack>) -> bool {
+    match (left, right) {
+        (None, None) => true,
+        (Some(left), Some(right)) => {
+            left.count() == right.count() && left.item().id(host) == right.item().id(host)
+        }
+        _ => false,
+    }
+}
+
+/// The pure models of the table recipes, for the runtime's matching rules.
+fn models_of(recipes: &[TableRecipe]) -> Vec<SolderingRecipe> {
+    let mut models = Vec::with_capacity(recipes.len());
+    for recipe in recipes {
+        models.push(recipe.model.clone());
+    }
+    models
+}
+
+/// The soldering table's carried recipes in the screen's selection order
+/// (sorted by result id, the order the client's list and the server's button
+/// both compute).
+fn ordered_soldering(host: &dyn Host, carried: &[Carried]) -> Vec<TableRecipe> {
+    let recipes = soldering_recipes(host, carried);
+    let mut ordered = Vec::with_capacity(recipes.len());
+    for index in selection_order(&models_of(&recipes)) {
+        ordered.push(recipes[index].clone());
+    }
+    ordered
+}
+
+/// The soldering table's ordered recipes and the player's inventory as
+/// matching stacks: what a button press and the result slot both need.
+fn soldering_view(
+    host: &dyn Host,
+    player: PlayerRef,
+) -> Option<(Vec<TableRecipe>, Vec<InventoryStack>)> {
+    let slots = player.inventory_slots(host)?;
+    let stacks = inventory_slot_stacks(host, &slots);
+    let carried = carried_slots(host, &slots);
+    Some((ordered_soldering(host, &carried), stacks))
+}
+
+/// The result button `button` still shows: its recipe's result when the
+/// inventory pays for it.
+fn next_for(host: &dyn Host, player: PlayerRef, button: usize) -> Option<ItemStack> {
+    let (recipes, stacks) = soldering_view(host, player)?;
+    let recipe = recipes.get(button)?;
+    if !can_assemble(&recipe.model, &stacks) {
+        return None;
+    }
+    Some(recipe.result.clone())
+}
+
+/// Show recipe `selected` (a button index in the screen's order) in the
+/// soldering table's result slot when the player's inventory pays for it, and
+/// clear it otherwise (`None` clears it); record what the slot shows.
+fn show_soldering(
+    host: &mut dyn ServerHost,
+    player: PlayerRef,
+    dimension: &str,
+    pos: [i32; 3],
+    selected: Option<usize>,
+) {
+    let Some(level) = player.level(&*host) else {
+        return;
+    };
+    let Some(entity) = host.block_entity(level, pos) else {
+        return;
+    };
+    let next = selected.and_then(|button| next_for(&*host, player, button));
+    let key = key_of(dimension, pos);
+    with_state(|state| match selected {
+        Some(button) => {
+            state.soldering_selected.insert(key, button);
+        }
+        None => {
+            state.soldering_selected.remove(&key);
+        }
+    });
+    let current = entity.item_slot(&*host, 0).ok().flatten();
+    if !same_stack(&*host, current.as_ref(), next.as_ref()) {
+        let _ = host.transaction(|host, tx| -> Result<(), ()> {
+            entity.set_item_slot(host, tx, 0, next).map_err(|_| ())?;
+            entity.set_changed(host).map_err(|_| ())?;
+            Ok(())
+        });
+    }
+    let written = entity.item_slot(&*host, 0).ok().flatten();
+    record_shown(&*host, dimension, pos, written);
+}
+
+/// The soldering table's screen list: every carried recipe in the screen's
+/// order, as the bytes its `screen_draw` reads back (`menu_extra_data`).
+pub fn on_menu_extra_data(
+    host: &mut dyn ServerHost,
+    event: &mut MenuExtraDataEvent<'_>,
+) -> Option<Vec<u8>> {
+    if event.menu != SOLDERING_MENU || event.block != SOLDERING_TABLE_BLOCK {
+        return None;
+    }
+    let player = host.player(event.player)?;
+    let (recipes, _) = soldering_view(&*host, player)?;
+    let mut list = Vec::with_capacity(recipes.len());
+    for recipe in &recipes {
+        list.push(recipe.model.result.clone());
+    }
+    Some(encode_soldering_list(&list))
+}
+
+/// Remember the stack the soldering table's result slot shows (or forget it
+/// when the slot is empty), so the table's tick can pay for a take.
+fn record_shown(host: &dyn Host, dimension: &str, pos: [i32; 3], stack: Option<ItemStack>) {
+    let key = key_of(dimension, pos);
+    with_state(|state| match stack {
+        Some(stack) => {
+            state
+                .soldering_shown
+                .insert(key, (stack.item().id(host), stack.count()));
+        }
+        None => {
+            state.soldering_shown.remove(&key);
+        }
+    });
+}
+
+/// Remove the planned counts from the player's inventory slots; the count
+/// actually removed.
+fn pay_inventory(
+    host: &mut dyn ServerHost,
+    player: PlayerRef,
+    slots: &[(u32, ItemStack)],
+    plan: &[SlotTake],
+) -> u32 {
+    let mut paid = 0;
+    for take in plan {
+        let found = slots.iter().find(|(slot, _)| *slot as usize == take.slot);
+        let Some((slot, stack)) = found else {
+            continue;
+        };
+        let Some(left) = stack.count().checked_sub(take.count) else {
+            continue;
+        };
+        let wrote = if left == 0 {
+            player.set_inventory_slot(host, *slot, None).is_ok()
+        } else {
+            let mut next = stack.clone();
+            next.set_count(left).is_ok() && player.update_inventory_slot(host, *slot, next).is_ok()
+        };
+        if wrote {
+            paid += take.count;
+        }
+    }
+    paid
+}
+
+/// Pay for the taken `result` out of `player`'s inventory: the first recipe
+/// that makes it and that the inventory pays for.
+fn pay_result(host: &mut dyn ServerHost, player: PlayerRef, result: &str) {
+    let Some((recipes, stacks)) = soldering_view(&*host, player) else {
+        return;
+    };
+    let Some((_, plan)) = plan_for_result(&models_of(&recipes), &stacks, result) else {
+        return;
+    };
+    let Some(slots) = player.inventory_slots(&*host) else {
+        return;
+    };
+    pay_inventory(host, player, &slots, &plan);
+}
+
+/// The soldering table's menu opened: remember who opened it and start with no
+/// recipe chosen (the screen's buttons fill the result).
+pub fn on_player_container_open(
+    host: &mut dyn ServerHost,
+    event: &mut PlayerContainerOpenEvent<'_>,
+) {
+    if event.menu != SOLDERING_MENU {
+        return;
+    }
+    let Some(pos) = event.pos else {
+        return;
+    };
+    let Some(player) = host.player(event.player) else {
+        return;
+    };
+    let dimension = event.dimension.to_string();
+    with_state(|state| {
+        state
+            .soldering_openers
+            .insert(pos, (dimension.clone(), event.player));
+    });
+    // Upstream's menu starts with no recipe chosen: the screen's buttons fill it.
+    show_soldering(host, player, &dimension, pos, None);
+}
+
+/// A take from the soldering result slot: pay the recipe and show the next one.
+/// This is the path of a guest's or a dedicated server player's click; the
+/// hosting player's own click is seen by the table's tick instead
+/// (`menu_slot_take` does not reach a mod for it at this pin).
+pub fn on_menu_slot_take(host: &mut dyn ServerHost, event: &mut MenuSlotTakeEvent<'_>) {
+    if event.menu != SOLDERING_MENU || event.slot != 0 {
+        return;
+    }
+    let Some(pos) = event.pos else {
+        return;
+    };
+    let Some(player) = host.player(event.player) else {
+        return;
+    };
+    let Some(level) = player.level(&*host) else {
+        return;
+    };
+    let Some(dimension) = level.dimension().id(&*host) else {
+        return;
+    };
+    let result = event.taken.item().id(&*host);
+    let key = key_of(&dimension, pos);
+    let selected = with_state(|state| state.soldering_selected.get(&key).copied());
+    pay_result(host, player, &result);
+    show_soldering(host, player, &dimension, pos, selected);
+}
+
+/// The soldering table's block entity: its one container slot is the menu's
+/// result, and its screen lays that slot out beside the player inventory.
+struct SolderingEntityPart;
+
+#[mod_api::horizon_part]
+impl BlockPart for SolderingEntityPart {}
+
+/// The soldering table's click: an empty hand opens its menu on its block entity.
+struct SolderingUsePart;
+
+#[mod_api::horizon_part]
+impl BlockPart for SolderingUsePart {
+    fn use_without_item(
+        &self,
+        host: &mut dyn ServerHost,
+        event: &mut UseWithoutItemEvent<'_>,
+    ) -> Option<InteractionResult> {
+        let click = event.click;
+        let level = host.level(dimension_name(click.dimension))?;
+        let entity = host.block_entity(level, click.pos)?;
+        let player = host.player(click.player)?;
+        // The menu's size is the block entity's item list length when the
+        // menu is built, and a lazy container list is empty until a stack is
+        // written: size it with one written and cleared stack first.
+        let marker = ItemStack::of(*SOLDERING_ITEM.get()?);
+        let _ = host.transaction(|host, tx| -> Result<(), ()> {
+            entity
+                .set_item_slot(host, tx, 0, Some(marker))
+                .map_err(|_| ())?;
+            entity.set_item_slot(host, tx, 0, None).map_err(|_| ())?;
+            Ok(())
+        });
+        match player.open_menu(host, entity) {
+            Ok(true) => Some(InteractionResult::Success),
+            _ => None,
+        }
+    }
+}
+
+#[mod_api::horizon_part]
+impl BlockEntityPart for SolderingEntityPart {
+    fn screen(&self, _: &dyn Host, event: &mut ScreenEvent<'_>) -> Option<Screen> {
+        if event.block != SOLDERING_TABLE_BLOCK {
+            return None;
+        }
+        Some(Screen {
+            width: 276.0,
+            height: 166.0,
+            slots: vec![Some([220.0, 38.0])],
+            inventory_y: 84.0,
+            inventory_x: 108.0,
+            ..Default::default()
+        })
+    }
+
+    /// The recipe buttons: every carried recipe as a result icon, from the list
+    /// the server handed over with the menu.
+    fn screen_draw(&self, host: &dyn ClientHost, event: &mut ScreenDrawEvent<'_>) {
+        if event.block != SOLDERING_TABLE_BLOCK {
+            return;
+        }
+        let data = host.screen_extra_data().unwrap_or_default();
+        let listed = decode_soldering_list(&data);
+        let origin = event.origin;
+        let draw = &mut *event.draw;
+        for (index, result) in listed.iter().enumerate() {
+            let [x, y, width, height] = soldering_button_rect(index);
+            let at = [origin[0] + x, origin[1] + y];
+            draw.fill([at[0], at[1], width, height], 0xFF8B8B8B);
+            draw.fill(
+                [at[0] + 1.0, at[1] + 1.0, width - 2.0, height - 2.0],
+                0xFF373737,
+            );
+            if let Some(item) = item_of(host, result) {
+                draw.item(item, [at[0] + 3.0, at[1]], 16.0);
+            }
+        }
+    }
+
+    /// A press on a recipe button: its index goes to the server as a menu
+    /// button id (`menu_button` selects that recipe).
+    fn screen_click(&self, host: &dyn ClientHost, event: &mut ScreenClickEvent<'_>) -> Option<i32> {
+        if event.block != SOLDERING_TABLE_BLOCK || event.right {
+            return None;
+        }
+        let data = host.screen_extra_data().unwrap_or_default();
+        let count = decode_soldering_list(&data).len();
+        let index = soldering_button_at(event.at, count)?;
+        i32::try_from(index).ok()
+    }
+
+    /// A recipe button pressed: select it and show its result when the
+    /// clicking player's inventory pays for it, else clear the result
+    /// (`SolderingMenu.onPlayerChoseRecipe`).
+    fn menu_button(&self, host: &mut dyn ServerHost, event: &mut MenuButtonEvent<'_>) {
+        let pos = event.context.pos;
+        let Ok(button) = usize::try_from(event.context.id) else {
+            return;
+        };
+        let Some(player) = host.player(event.context.player) else {
+            return;
+        };
+        let Some(level) = player.level(&*host) else {
+            return;
+        };
+        let Some(dimension) = level.dimension().id(&*host) else {
+            return;
+        };
+        let Some((recipes, stacks)) = soldering_view(&*host, player) else {
+            return;
+        };
+        let Some(recipe) = recipes.get(button) else {
+            return;
+        };
+        let next = if can_assemble(&recipe.model, &stacks) {
+            Some(recipe.result.clone())
+        } else {
+            None
+        };
+        match event.entity.items.first_mut() {
+            Some(slot) => *slot = next.clone(),
+            None => event.entity.items.push(next.clone()),
+        }
+        let key = key_of(&dimension, pos);
+        with_state(|state| {
+            state.soldering_selected.insert(key, button);
+        });
+        record_shown(&*host, &dimension, pos, next);
+    }
+
+    fn block_entity_ticks(&self, _: &dyn Host, event: &mut mod_api::BlockEntityTicksEvent<'_>) {
+        if event.block == SOLDERING_TABLE_BLOCK {
+            event.ticks = true;
+        }
+    }
+
+    fn block_entity_tick(
+        &self,
+        host: &mut dyn ServerHost,
+        event: &mut mod_api::BlockEntityTickEvent<'_>,
+    ) {
+        let pos = event.pos;
+        let opener = with_state(|state| state.soldering_openers.get(&pos).cloned());
+        let Some((dimension, uuid)) = opener else {
+            return;
+        };
+        let key = key_of(&dimension, pos);
+        let shown = with_state(|state| state.soldering_shown.get(&key).cloned());
+        let Some((result, _)) = shown else {
+            return;
+        };
+        if event
+            .entity
+            .items
+            .first()
+            .and_then(Option::as_ref)
+            .is_some()
+        {
+            return;
+        }
+        // The result left the slot: pay from the opener's inventory and show
+        // the chosen recipe's next result, if any. (The hosting player's take
+        // is not told to the mods.)
+        let Some(player) = host.player(uuid) else {
+            return;
+        };
+        let selected = with_state(|state| state.soldering_selected.get(&key).copied());
+        pay_result(host, player, &result);
+        let next = selected.and_then(|button| next_for(&*host, player, button));
+        match event.entity.items.first_mut() {
+            Some(slot) => *slot = next.clone(),
+            None => event.entity.items.push(next.clone()),
+        }
+        record_shown(&*host, &dimension, pos, next);
+    }
+}
+
+/// The soldering table's menu: its result slot gives up only a result the
+/// player's inventory still pays for.
+struct SolderingMenuPart;
+
+#[mod_api::horizon_part]
+impl MenuPart for SolderingMenuPart {
+    fn menu_slot_pickup(&self, host: &dyn Host, event: &mut MenuSlotPickupEvent<'_>) {
+        if event.menu != SOLDERING_MENU || event.container != MenuContainer::Main || event.slot != 0
+        {
+            return;
+        }
+        event.may_pickup = may_take(host, event);
+    }
+}
+
+/// Whether the player can pay for the stack the result slot shows.
+fn may_take(host: &dyn Host, event: &MenuSlotPickupEvent<'_>) -> bool {
+    let Some(uuid) = event.context.player else {
+        return false;
+    };
+    let Some(player) = host.player(uuid) else {
+        return false;
+    };
+    // The server sees every inventory slot; a client prediction sees the main
+    // inventory only, and the server's answer stands.
+    let (stacks, carried) = if let Some(slots) = player.inventory_slots(host) {
+        (
+            inventory_slot_stacks(host, &slots),
+            carried_slots(host, &slots),
+        )
+    } else {
+        let Some(inventory) = player.inventory(host) else {
+            return false;
+        };
+        (
+            inventory_stacks(host, &inventory),
+            carried_inventory(host, &inventory),
+        )
+    };
+    let recipes = soldering_recipes(host, &carried);
+    recipes.iter().any(|recipe| {
+        recipe.model.result == event.stack.item().id(host)
+            && recipe.model.result_count == event.stack.count()
+            && can_assemble(&recipe.model, &stacks)
+    })
+}
 
 #[cfg(test)]
 mod tests {
@@ -2759,6 +4401,8 @@ mod tests {
             "morered:redwire_post",
             "morered:redwire_post_plate",
             "morered:redwire_post_relay_plate",
+            "morered:bundled_cable_post",
+            "morered:hexidecrubrometer",
             "morered:and_gate",
             "morered:pulse_gate",
             "morered:bitwise_and_gate",
@@ -2766,7 +4410,7 @@ mod tests {
             assert!(ids.contains(&id), "{id} has no part");
         }
         // Every content block of the port except the recipe-only `stone_plate` carries one.
-        assert_eq!(ids.len(), 13 + 6 + 17 + 2 + 3);
+        assert_eq!(ids.len(), 13 + 6 + 17 + 2 + 5);
         assert!(!ids.contains(&"morered:stone_plate"));
     }
 
@@ -2779,6 +4423,7 @@ mod tests {
         assert!(has_block_entity("morered:red_network_cable"));
         assert!(has_block_entity("morered:bitwise_or_gate"));
         assert!(has_block_entity("morered:redwire_post_plate"));
+        assert!(has_block_entity("morered:bundled_cable_post"));
         assert!(!has_block_entity("morered:and_gate"));
     }
 

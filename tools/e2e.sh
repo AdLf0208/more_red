@@ -20,6 +20,10 @@
 #    stays powered, a falling edge keeps it off, a new edge pulses again; a
 #    diode in the same wiring holds (differential) and stone emits nothing
 #  - a pulse drives a latch (another gate), which records and holds it
+#  - pulse persistence: armed from B, the rig's chunk unloaded (teleport 512
+#    blocks away), then back: the block tick saved with the chunk dropped
+#    `powered`; the same rig clears without leaving, and a stone gate stays
+#    dark
 #  - all 96 pulse states are accepted (`setblock` with every property)
 #  - counterfactual: the gate replaced by stone, all inputs powered -> dark
 #  - bitwise NOT: cable A channel 1 high writes channel 1 low on cable B (lamp
@@ -36,9 +40,21 @@
 #    blue line does not feed an adjacent unpowered red line; cutting the blue
 #    line darkens only its far side, and removing a source drains only its own
 #    colour
-#  - drops: a broken wire or cable drops one item per attached subwire (3 for
-#    three subwires, nothing for an empty wire); a dirt block in the same cell
-#    still drops its one item, so the hook leaves other drops alone
+#  - wire item: a click on a sturdy face adds the subwire on the wire beside
+#    it (the clicked face's opposite) and keeps the existing ones; the item is
+#    consumed once, an already attached face spends nothing, and a stick adds
+#    nothing
+#  - neighborChanged materialisation: a wire beside a cell that just became
+#    air refills it with an empty corner wire (the update_shape event carries
+#    the changed direction), while a no-diagonal control stays air
+#  - left click: a dirt block under the crosshair is still mined and drops its
+#    one item (the hook leaves non-wire digs alone); a wire's whole-block loot
+#    is no longer reachable from a player click - the segment-destroy hook
+#    cancels it (recorded in notes.md)
+#  - segment destroy: a left click on a wire clears exactly the clicked subwire
+#    (the others stay) and drops one item in survival; a second click on a face
+#    with no subwire changes nothing, and in creative the state clears with no
+#    drop; a coloured cable follows the same rule
 #  - plate placement: a click on a floor, a wall and a ceiling support sets
 #    `facing` to the clicked face's opposite and `rotation` to the clicked
 #    quadrant's index (the same quadrant clicked at a yaw ~180 degrees away
@@ -46,6 +62,29 @@
 #  - plate rod rotation: a wooden-rod click advances `rotation` a quarter turn
 #    (coal does nothing), and the west lamp lights at rotation 1 and goes dark
 #    at rotation 2
+#  - bundled cable post: a bundled cable's channel 3 (29) steps down to 28 in
+#    the post, the bundled spool links a second post (27), a channel-3 relay
+#    lamp lights while a channel-5 relay stays dark, the source removal drains
+#    both posts, cutting the link darkens the far one, six states accepted
+#  - carried recipes: redwire_post, redwire_post_plate, redwire_post_relay_plate,
+#    redwire_spool, bundled_cable_post, bundled_cable_spool, the sixteen
+#    coloured network cables, the bundled network
+#    cable and its relay plate, the thirteen gate plates, stone_plate and its
+#    slab round-trip each match in a real crafting table, reach the inventory
+#    with their declared count, empty their grid and consume their key
+#    ingredient; dirt swaps yield no result; the two stonecutting recipes cut
+#    at a real stonecutter (the offer listed, a wrong-output control, the
+#    selected stone_plate result asserted in slot 650 and taken with the input
+#    consumed) (tools/craft_phase.py)
+#  - soldering table: its menu lists every carried morered:soldering recipe as a
+#    button (sorted by result id); every button selects its own recipe from a full
+#    inventory, a latch is taken with the quarter slab and three redstone
+#    consumed, an unpayable recipe leaves the result empty, the bundled cable
+#    post assembles from its ingredients, and a dirt inventory yields no result
+#  - hexidecrubrometer: a redstone block behind a wall display reads 15, removing
+#    it drains to 0, an eleven-wire line reads 5 (0 without the source), a floor
+#    display reads down and a ceiling one up, a real placement faces the player,
+#    and all 192 states are accepted
 set -euo pipefail
 
 CLONE=/home/adlf/Desktop/all_the_mods_10_rust_rewrite
@@ -77,6 +116,11 @@ CONTROL_WORLD=MoreRedControl
 [ -d "$RES/assets" ] || { echo "missing prepared resources: $RES" >&2; exit 1; }
 
 SCRATCH=$(mktemp -d /tmp/opencode/morered-home.XXXXXX)
+# Frames for the vision gate (`ctl screenshot`); the hosted workflow points
+# SHOT_DIR at its uploaded e2e-shots/ folder. `--offscreen` (not `--headless`)
+# is the launch mode that can render.
+SHOT_DIR=${SHOT_DIR:-$SCRATCH/shots}
+mkdir -p "$SHOT_DIR"
 export HORIZON_HOME=$SCRATCH/game
 export HORIZON_LAUNCHER_HOME=$SCRATCH/launcher
 export XDG_DATA_HOME=$SCRATCH/data
@@ -100,6 +144,12 @@ break_wire() {
         || fail "cannot aim at $1 $2 $3: $(tr -d '\n' <<<"$aim" | cut -c1-300) at $(ctl state | jq -c '.player.position')"
     ctl wait 2 >/dev/null
     reply=$(ctl break "$1" "$2" "$3") || fail "cannot break $1 $2 $3: $reply"
+}
+# `/setblock … destroy` runs the old block's loot table and the block-drop
+# hooks: the wire loot path now that a wire left click is cancelled (segment
+# destroy below).
+destroy_at() { # x y z
+    ctl command "execute in minecraft:the_end run setblock $1 $2 $3 minecraft:air destroy" >/dev/null
 }
 lamp_state() { ctl block 0 64 -1 | jq -r '.state'; }
 lamp_at() { ctl block "$1" "$2" "$3" | jq -r '.state'; }
@@ -143,6 +193,143 @@ expect_state_has() { # x y z substring
             exit 1
             ;;
     esac
+}
+# The block at a position is air (an unloaded read is not air).
+expect_air() { # x y z
+    local name
+    name=$(ctl block "$1" "$2" "$3" | jq -r '.name // .block // ""')
+    if [ "$name" != "minecraft:air" ]; then
+        echo "FAIL: expected air at $1,$2,$3, got '$name'" >&2
+        exit 1
+    fi
+    echo "block $1,$2,$3: air"
+}
+# An empty wire: the wire block with every subwire property false.
+expect_empty_wire() { # x y z
+    local state face
+    state=$(state_at "$1" "$2" "$3")
+    case "$state" in
+        morered:*wire*) ;;
+        *)
+            echo "FAIL: expected an empty wire at $1,$2,$3, got '$state'" >&2
+            exit 1
+            ;;
+    esac
+    for face in down up north south west east; do
+        case "$state" in
+            *"$face=true"*)
+                echo "FAIL: expected an empty wire at $1,$2,$3, got $state" >&2
+                exit 1
+                ;;
+        esac
+    done
+    echo "empty wire $1,$2,$3: $state"
+}
+
+# The held stack through the server's own view (`/data get entity @s SelectedItem`).
+selected_item_text() {
+    ctl command "data get entity @s SelectedItem" | jq -r '.chat // [] | join(" ")'
+}
+expect_selected_damage() { # damage
+    local text
+    text=$(selected_item_text)
+    case "$text" in
+        *"\"minecraft:damage\": $1"*) echo "selected spool damage: $1" ;;
+        *)
+            echo "FAIL: expected the held spool at damage $1, got: $text" >&2
+            exit 1
+            ;;
+    esac
+}
+expect_no_selected_spool() {
+    local text
+    text=$(selected_item_text)
+    case "$text" in
+        *redwire_spool*)
+            echo "FAIL: the spool should be gone, got: $text" >&2
+            exit 1
+            ;;
+        *) echo "selected item after the break: $text" ;;
+    esac
+}
+# One post's saved link list (`connections`, relative offsets).
+post_links_text() {
+    ctl command "execute in minecraft:the_end run data get block $1 $2 $3 connections" \
+        | jq -r '.chat // [] | join(" ")'
+}
+expect_post_links() { # x y z offset-text
+    local text
+    text=$(post_links_text "$1" "$2" "$3")
+    case "$text" in
+        *"$4"*) echo "post $1,$2,$3 connections: $text" ;;
+        *)
+            echo "FAIL: expected post $1,$2,$3 to link $4, got: $text" >&2
+            exit 1
+            ;;
+    esac
+}
+expect_post_unlinked() { # x y z offset-text
+    local text
+    text=$(post_links_text "$1" "$2" "$3")
+    case "$text" in
+        *"$4"*)
+            echo "FAIL: post $1,$2,$3 still links $4: $text" >&2
+            exit 1
+            ;;
+        *) echo "post $1,$2,$3 has no link to $4: $text" ;;
+    esac
+}
+# A click that must work: its error is the failure message instead of being
+# lost in a redirect. The eye can be a tick behind a teleport, so aim first and
+# retry once.
+interact_at() { # x y z face
+    local out
+    ctl look-at-block "$1" "$2" "$3" >/dev/null 2>&1 || true
+    ctl wait 2
+    if ! out=$(ctl interact "$1" "$2" "$3" "$4" 2>&1); then
+        ctl look-at-block "$1" "$2" "$3" >/dev/null 2>&1 || true
+        ctl wait 4
+        out=$(ctl interact "$1" "$2" "$3" "$4" 2>&1) \
+            || fail "interact at $1,$2,$3 face $4: $out"
+    fi
+}
+# A left click that must land on the block at x y z: aim, verify the crosshair
+# names it, retry a few times (the eye can lag a teleport), then click.
+click_on_block() { # x y z aimx aimy aimz
+    local tries=0 hit=false
+    while [ "$tries" -lt 4 ]; do
+        ctl look-at "$4" "$5" "$6" >/dev/null 2>&1 || true
+        ctl wait 2
+        hit=$(ctl looking-at | jq -r --argjson x "$1" --argjson y "$2" --argjson z "$3" \
+            '.block.pos == [$x, $y, $z]' 2>/dev/null || echo false)
+        [ "$hit" = true ] && break
+        tries=$((tries + 1))
+    done
+    [ "$hit" = true ] || fail "cannot aim at $1,$2,$3"
+    ctl mouse left click >/dev/null
+}
+# Aim at a block with a right click: the eye can lag a teleport or a model
+# update, so aim, verify the crosshair names the support, retry a few times,
+# then right-click. `ctl tp` moves the client only; the server re-syncs it and
+# does the use-item raycast, so callers teleport through `tp_to`.
+right_click_block() { # block x y z, aim ax ay az
+    local tries=0 hit=false
+    while [ "$tries" -lt 4 ]; do
+        ctl look-at "$4" "$5" "$6" >/dev/null 2>&1 || true
+        ctl wait 2
+        hit=$(ctl looking-at | jq -r --argjson x "$1" --argjson y "$2" --argjson z "$3" \
+            '.block.pos == [$x, $y, $z]' 2>/dev/null || echo false)
+        [ "$hit" = true ] && break
+        tries=$((tries + 1))
+    done
+    [ "$hit" = true ] || fail "cannot aim at $1,$2,$3 (looking-at: $(ctl looking-at 2>&1 | head -c 300)) at $(ctl state | jq -c '{pos:.player.position,selected}')"
+    ctl mouse right click >/dev/null 2>&1 || true
+    ctl wait 4
+}
+# `ctl tp` sets the client position only (the server re-syncs it), so a move
+# the server must see is the teleport command, as in the wire-item phase.
+tp_to() { # x y z
+    ctl command "execute in minecraft:the_end run tp @s $1 $2 $3" >/dev/null
 }
 
 # The wire's saved per-face power (`Data get block`; upstream
@@ -222,6 +409,27 @@ expect_bitwise_power() { # x y z channel expected
     echo "bitwise plate $1,$2,$3 channel $4: $got"
 }
 
+# A bundled cable post's saved channel power
+# (`BundledCablePostBlockEntity.POWER`, a 16-byte array).
+bundled_post_channel_power() { # x y z channel
+    local text
+    text=$(ctl command "execute in minecraft:the_end run data get block $1 $2 $3 power" \
+        | jq -r '.chat // [] | join(" ")')
+    printf '%s' "$text" \
+        | sed -E 's/.*\[B; *([0-9, b]+)\].*/\1/' \
+        | awk -v slot="$4" -F',' '{ value=$(slot + 1); gsub(/[^0-9]/,"",value); print value }'
+}
+expect_bundled_post_power() { # x y z channel expected
+    local got
+    got=$(bundled_post_channel_power "$1" "$2" "$3" "$4")
+    if [ "$got" != "$5" ]; then
+        echo "FAIL: expected bundled post $1,$2,$3 channel $4 raw $5, got '$got'" >&2
+        ctl command "execute in minecraft:the_end run data get block $1 $2 $3 power" >&2 || true
+        exit 1
+    fi
+    echo "bundled post $1,$2,$3 channel $4: $got"
+}
+
 # The two-input rig's two output lamps: channel 1 at (0,65,41), channel 5 at
 # (1,65,42).
 expect_outputs() { # channel-1 lit, channel-5 lit
@@ -231,45 +439,49 @@ expect_outputs() { # channel-1 lit, channel-5 lit
 
 SAMPLES=$SCRATCH/pulse-samples.txt
 SAMPLE_IN=$SCRATCH/pulse-samples.in
-# Raise B at (0,64,1) and sample the pulse gate in the same script, one
-# command per tick, so the 2-tick `powered` window is visible. Fails unless a
-# `powered=true` sample is followed by the clear (`input_b=true,powered=false`).
+# Raise B at (0,64,1) and sample the pulse gate and its lamp in the same
+# script, one command per tick. The lamp records the pulse: it stays lit four
+# ticks after the pulse's power drops (RedstoneLampBlock schedules its off),
+# so the 2-tick `powered` window is observable through it even though a ctl
+# read lags the world by about a tick. Fails unless a lit lamp sample is
+# followed by the gate's clear (`input_b=true,powered=false`).
 pulse_sample() {
-    local seen_high=0 cleared=0 line state
+    local seen_lit=0 cleared=0 line state
     {
         echo "command execute in minecraft:the_end run setblock 0 64 1 minecraft:redstone_block"
-        for _ in $(seq 1 20); do
+        for _ in $(seq 1 12); do
             # `script` runs lines back to back, so without an explicit tick
-            # between samples all 20 reads land inside the 2-tick pulse.
+            # between samples all reads land in the same tick.
             echo "wait 1"
+            echo "block 0 64 -1"
             echo "block 0 64 0"
         done
     } > "$SAMPLE_IN"
     ctl script "$SAMPLE_IN" > "$SAMPLES" || true
-    echo "-- pulse samples --"
+    echo "-- pulse samples (lamp, gate) --"
     while IFS= read -r line; do
         state=$(echo "$line" | jq -r '.state // empty')
         [ -n "$state" ] || continue
-        echo "  $state"
         case "$state" in
-            *powered=true*) seen_high=1 ;;
-            *input_b=true,powered=false*)
-                if [ "$seen_high" = 1 ]; then
+            *redstone_lamp*lit=true*) seen_lit=1; echo "  lamp lit: $state" ;;
+            *pulse_gate*input_b=true,powered=false*)
+                if [ "$seen_lit" = 1 ]; then
                     cleared=1
+                    echo "  gate cleared: $state"
                     break
                 fi
                 ;;
         esac
     done < "$SAMPLES"
-    if [ "$seen_high" != 1 ]; then
-        echo "FAIL: no powered=true sample after the rising edge" >&2
+    if [ "$seen_lit" != 1 ]; then
+        echo "FAIL: the pulse never lit the lamp after the rising edge" >&2
         exit 1
     fi
     if [ "$cleared" != 1 ]; then
         echo "FAIL: the sample never showed the pulse clear (input_b=true,powered=false)" >&2
         exit 1
     fi
-    echo "pulse: armed and cleared in the sampled window"
+    echo "pulse: lit the lamp and cleared in the sampled window"
 }
 
 cleanup() {
@@ -292,12 +504,15 @@ launch() { # launch [WORLD] [GAME]
     local game=${2:-$GAME}
     rm -f "$SOCK"
     cd "$SCRATCH"
-    local args=(--game "$game" --world "$world" --seed 20261103 --creative --headless --wait
+    local args=(--game "$game" --world "$world" --seed 20261103 --creative --offscreen --wait
                 --resources "$RES")
     if [ -n "$CONTENT_DIR" ]; then
         args+=(--dev-mod "$CONTENT_DIR")
     fi
-    "$CTL" --socket "$SOCK" launch "${args[@]}" >/dev/null
+    local reply
+    if ! reply=$("$CTL" --socket "$SOCK" launch "${args[@]}" 2>&1); then
+        fail "launch (${args[*]}): $reply"
+    fi
     ctl wait-ready 120
 }
 
@@ -322,6 +537,14 @@ control_leg() {
         || fail "the control game has a redwire spool, so the package did not supply it"
     echo "  without the package: no spool item, the plate cell stayed $name"
     ctl quit >/dev/null 2>&1 || true
+    # The process exits after the quit reply; launching the next game in the
+    # same home while it still runs is refused (ctl launch exit 3).
+    for _ in $(seq 1 60); do
+        ctl state >/dev/null 2>&1 || break
+        sleep 1
+    done
+    # The socket closes before the process finishes writing its log.
+    sleep 3
 }
 
 echo "== launch (The End, the launcher-built game) =="
@@ -372,6 +595,10 @@ setblock "0 64 -1 minecraft:redstone_lamp"
 setblock "0 64 0 morered:and_gate[facing=down,rotation=0,input_a=false,input_b=false,input_c=false]"
 ctl wait 6
 if [ "$SELFTEST" = 1 ]; then
+    # The hosted inverted leg accepts a failed run only when this marker is in
+    # the log (ports/_shared/github-actions-pipeline.md); the assertion below
+    # must then fail, because the unpowered gate is dark.
+    echo "(selftest, must fail): the unpowered AND gate is asserted lit"
     expect_lamp true   # selftest: the unpowered gate is asserted lit (must FAIL)
 else
     expect_lamp false
@@ -594,6 +821,81 @@ setblock "0 64 -1 minecraft:redstone_lamp"
 ctl wait 6
 expect_lamp false
 
+echo "== pulse persistence: the clear is a block tick saved with its chunk =="
+# A second rig far from the origin, where only the player keeps chunks loaded
+# (the dragon arena ticket holds the origin), so a teleport away really
+# unloads it and the pending clear is saved with the chunk.
+P_X=2000; P_Y=64; P_Z=0; FAR_X=2512
+ctl command "execute in minecraft:the_end run tp @s $FAR_X.5 $P_Y $P_Z.5" >/dev/null
+ctl wait 40
+ctl command "execute in minecraft:the_end run fill $((FAR_X-4)) $((P_Y-1)) -4 $((FAR_X+4)) $((P_Y-1)) 4 minecraft:stone" >/dev/null
+ctl command "execute in minecraft:the_end run fill $((FAR_X-4)) $P_Y -4 $((FAR_X+4)) $((P_Y+3)) 4 minecraft:air" >/dev/null
+ctl command "execute in minecraft:the_end run tp @s $P_X.5 $P_Y $P_Z.5" >/dev/null
+ctl wait 20
+ctl command "execute in minecraft:the_end run fill $((P_X-2)) $((P_Y-1)) -2 $((P_X+2)) $((P_Y-1)) 2 minecraft:stone" >/dev/null
+ctl command "execute in minecraft:the_end run fill $((P_X-2)) $P_Y -2 $((P_X+2)) $((P_Y+3)) 2 minecraft:air" >/dev/null
+setblock "$P_X $P_Y -1 minecraft:redstone_lamp"
+setblock "$P_X $P_Y 0 morered:pulse_gate[facing=down,rotation=0,input_b=false,powered=false]"
+ctl wait 6
+expect_state_has $P_X $P_Y 0 "input_b=false,powered=false"
+
+echo "== pulse control: the same rig clears in the window without leaving =="
+setblock "$P_X $P_Y 1 minecraft:redstone_block"
+ctl wait 6
+expect_state_has $P_X $P_Y 0 "input_b=true,powered=false"
+echo "pulse control: armed and cleared without a chunk unload"
+
+echo "== stone control: the same rig with stone stays dark =="
+setblock "$P_X $P_Y 0 minecraft:stone"
+setblock "$P_X $P_Y -1 minecraft:redstone_lamp"
+ctl wait 4
+expect_lamp_at $P_X $P_Y -1 false
+setblock "$P_X $P_Y 1 minecraft:air"
+setblock "$P_X $P_Y 0 morered:pulse_gate[facing=down,rotation=0,input_b=false,powered=false]"
+ctl wait 4
+expect_state_has $P_X $P_Y 0 "input_b=false,powered=false"
+
+echo "== armed, chunk unloaded, back: the clear is saved, not lost =="
+# Arm from B and leave in the same tick, stay away long enough for the chunk
+# to unload (its pending block tick is saved with it), then return: the saved
+# tick fires and drops `powered`, keeping `input_b`. The 0.2.4 package kept the
+# clear in memory, so its gate came back still powered.
+PULSE_RELOAD=$SCRATCH/pulse-reload.in
+{
+    echo "command execute in minecraft:the_end run setblock $P_X $P_Y 1 minecraft:redstone_block"
+    echo "command execute in minecraft:the_end run tp @s $FAR_X.5 $P_Y $P_Z.5"
+    echo "wait 100"
+    echo "block $P_X $P_Y 0"
+    echo "command execute in minecraft:the_end run tp @s $P_X.5 $P_Y $P_Z.5"
+    echo "wait 1"
+    echo "block $P_X $P_Y 0"
+    echo "wait 2"
+    echo "block $P_X $P_Y 0"
+    echo "wait 6"
+    echo "block $P_X $P_Y 0"
+} > "$PULSE_RELOAD"
+ctl script "$PULSE_RELOAD" > "$SCRATCH/pulse-reload.out" || true
+echo "-- pulse reload timeline: away (must read loaded:false), then after the return --"
+while IFS= read -r line; do
+    echo "  $line"
+done < "$SCRATCH/pulse-reload.out"
+# The away read must show the rig's chunk unloaded: with it loaded, the clear
+# would prove nothing about the saved tick.
+away=$(grep -F '"pos":[2000,64,0]' "$SCRATCH/pulse-reload.out" | head -1)
+if echo "$away" | jq -e '.loaded == false' >/dev/null; then
+    echo "the rig's chunk was unloaded while away"
+else
+    echo "FAIL: the rig's chunk stayed loaded while away: $away" >&2
+    exit 1
+fi
+expect_state_has $P_X $P_Y 0 "input_b=true,powered=false"
+expect_lamp_at $P_X $P_Y -1 false
+setblock "$P_X $P_Y 1 minecraft:air"
+ctl wait 4
+# Back to the main rig area; the far platform unloads with the player gone.
+ctl command "execute in minecraft:the_end run tp @s 0.5 64 0.5" >/dev/null
+ctl wait 10
+
 echo "== wire: a three-wire line lights a lamp past its end =="
 # The lamp is placed before the source so its own neighbour update sees the
 # powered wire (lamps compute lit on neighbour changes).
@@ -617,10 +919,12 @@ setblock "8 64 8 morered:red_alloy_wire[down=true]"
 setblock "8 63 8 minecraft:air"
 ctl wait 6
 expect_state_has 8 64 8 "down=false"
-# A restored floor does not add the subwire back: only placement does.
+# A restored floor is a neighbour change: the wire is now empty and renders no
+# edge, so it is removed (upstream's onRemove/neighborChanged rule). A floor
+# restore never adds the subwire back: only placement does.
 setblock "8 63 8 minecraft:stone"
 ctl wait 6
-expect_state_has 8 64 8 "down=false"
+expect_air 8 64 8
 
 echo "== wire: power decays one per block (doubled) and reaches zero at wire 29 =="
 # A 32-wire line on the floor, fed by a redstone block at its west end.
@@ -738,6 +1042,156 @@ ctl wait 6
 expect_state_has 31 64 10 "down=true"
 expect_state_has 31 64 10 "axis=y"
 
+echo "== wire item: a click on a sturdy face adds a subwire to the wire beside it =="
+# `WireBlockItem.useOn`: clicking a sturdy face with the same wire item adds
+# the subwire on the wire at the far side of that face, on the face touching
+# the clicked block (the clicked face's opposite), keeping the wire's other
+# subwires. Clicking the south face of the stone at (0,64,69) therefore adds
+# north to the floor wire at (0,64,70), whose down stays.
+ctl command "execute in minecraft:the_end run fill -2 63 68 6 63 72 minecraft:stone" >/dev/null
+ctl command "execute in minecraft:the_end run fill -2 64 68 6 67 72 minecraft:air" >/dev/null
+setblock "0 64 70 morered:red_alloy_wire[down=true]"
+setblock "0 64 69 minecraft:stone"
+ctl command "execute in minecraft:the_end run tp @s 0.5 64 71.5" >/dev/null
+ctl wait 6
+ctl command "gamemode survival @s" >/dev/null
+ctl command "clear @s" >/dev/null
+ctl give morered:red_alloy_wire 2 >/dev/null
+ctl wait 2
+ctl select morered:red_alloy_wire >/dev/null
+ctl interact 0 64 69 south >/dev/null
+ctl wait 6
+expect_state_has 0 64 70 "north=true"
+expect_state_has 0 64 70 "down=true"
+wire_count=$(ctl inventory | jq -r '.counts["morered:red_alloy_wire"] // 0')
+[ "$wire_count" = 1 ] || fail "the wire item click left $wire_count wire items, expected 1 (one consumed)"
+echo "the wire item was consumed by the added subwire (2 -> 1)"
+# A second click on the same, already attached face adds nothing and spends
+# nothing (upstream falls through to ordinary placement, which cannot place
+# into the non-empty wire cell).
+ctl interact 0 64 69 south >/dev/null
+ctl wait 4
+wire_count=$(ctl inventory | jq -r '.counts["morered:red_alloy_wire"] // 0')
+[ "$wire_count" = 1 ] || fail "a click on an already attached face spent an item ($wire_count left)"
+expect_state_has 0 64 70 "north=true"
+# Counterfactual: a stick (not a wire item) changes nothing on the same rig.
+setblock "2 64 70 morered:red_alloy_wire[down=true]"
+setblock "2 64 69 minecraft:stone"
+ctl command "item replace entity @s hotbar.0 with minecraft:stick 1" >/dev/null
+ctl wait 2
+ctl select 1
+ctl interact 2 64 69 south >/dev/null
+ctl wait 4
+expect_state_has 2 64 70 "north=false"
+expect_state_has 2 64 70 "down=true"
+if [ "$SELFTEST" = 1 ]; then
+    # The generic inversion already fails at the AND gate, so this line is
+    # not reached there; it keeps the family's own inversion honest if the
+    # earlier assertion ever changes.
+    echo "(selftest, must fail): the wire item's added subwire is asserted absent"
+    expect_state_has 0 64 70 "north=false"
+fi
+ctl command "gamemode creative @s" >/dev/null
+ctl command "clear @s" >/dev/null
+
+echo "== setPlacedBy: a placed wire materialises an empty wire only in a corner cell =="
+# `AbstractWireBlock.setPlacedBy` -> `addEmptyWireToAir`: when a wire is placed,
+# an adjacent air cell becomes an empty wire block only when a perpendicular
+# subwire of the placed wire corners there with a diagonal wire of the same
+# block attached back toward the air. A lone wire materialises nothing.
+echo "  band and wire items"
+ctl command "execute in minecraft:the_end run fill 8 63 76 16 63 88 minecraft:stone"
+ctl command "execute in minecraft:the_end run fill 8 64 76 16 70 88 minecraft:air"
+ctl give morered:red_alloy_wire 8
+# A give lands on the next tick: wait before selecting it.
+ctl wait 2
+ctl select morered:red_alloy_wire
+ctl wait 2
+# Rig A, the wire item's add path (upstream's second setPlacedBy call site):
+# the floor wire at (10,64,79) is placed first (only the floor is beside it).
+echo "  rig A: place the floor wire"
+ctl command "execute in minecraft:the_end run tp @s 10.5 64 80.5"
+ctl wait 4
+ctl place 10 64 79 --item morered:red_alloy_wire
+ctl wait 3
+expect_state_has 10 64 79 "down=true"
+# Then the support and a diagonal wire attached to its top.
+setblock "10 64 78 minecraft:stone"
+setblock "10 65 78 morered:red_alloy_wire[down=true]"
+# The wire item click on the support's south face adds north to the wire at
+# (10,64,79); the materialisation then fills the corner cell above it.
+echo "  rig A: click the support's south face"
+ctl interact 10 64 78 south
+ctl wait 5
+expect_state_has 10 64 79 "north=true"
+expect_empty_wire 10 65 79
+# The air beside the wire's other faces stays air.
+expect_air 10 64 80
+# Rig B, the block-placement hook: the wire placed on the floor at (14,64,84)
+# has a diagonal wire in the hole south of its support, attached back north.
+echo "  rig B: place on the floor beside the diagonal wire"
+ctl command "execute in minecraft:the_end run tp @s 14.5 64 86.5"
+ctl wait 4
+setblock "14 63 85 morered:red_alloy_wire[north=true]"
+ctl place 14 64 84 --item morered:red_alloy_wire
+ctl wait 5
+expect_state_has 14 64 84 "down=true"
+expect_empty_wire 14 64 85
+# Counterfactual: a lone wire (no perpendicular/diagonal pair) materialises
+# nothing beside it.
+echo "  counterfactual: a lone wire"
+ctl command "execute in minecraft:the_end run tp @s 12.5 64 80.5"
+ctl wait 4
+ctl place 12 64 79 --item morered:red_alloy_wire
+ctl wait 5
+expect_state_has 12 64 79 "down=true"
+expect_air 12 65 79
+expect_air 12 64 80
+# Removing the wire takes the empty corner block with it (no edge remains).
+# Stand farther south so the eye ray to the wire stays under the empty block's
+# slab above it and the wire's own face is the visible one.
+ctl command "execute in minecraft:the_end run tp @s 10.5 64 82.5" >/dev/null
+ctl wait 4
+# The wire's left click is now cancelled (segment destroy), so the whole block
+# is removed through the command's destroy mode (the loot path).
+destroy_at 10 64 79
+ctl wait 5
+expect_air 10 65 79
+ctl command "execute in minecraft:the_end run tp @s 3.5 64 3.5" >/dev/null
+ctl wait 2
+
+echo "== neighborChanged: a wire refills a cell that just became air =="
+# `AbstractWireBlock.neighborChanged`: a non-empty wire re-runs
+# addEmptyWireToAir when a neighbour becomes air. The pin's update_shape event
+# carries the changed direction, position and state; its level is read-only,
+# so the write is queued and applied at the level tick.
+ctl command "execute in minecraft:the_end run tp @s 10.5 64 82.5" >/dev/null
+ctl wait 2
+setblock "10 64 78 minecraft:stone"
+setblock "10 64 79 morered:red_alloy_wire[north=true]"
+setblock "10 65 78 morered:red_alloy_wire[down=true]"
+setblock "10 65 79 minecraft:stone"
+ctl wait 4
+expect_state_has 10 64 79 "north=true"
+break_wire 10 65 79
+ctl wait 6
+expect_state_has 10 64 79 "north=true"
+expect_empty_wire 10 65 79
+ctl screenshot "$SHOT_DIR/wire-rematerialise.png" >/dev/null 2>&1 || true
+echo "  screenshot: wire-rematerialise.png (read-open by the agent, never committed)"
+# Counterfactual: the same stone beside a wire with no diagonal wire stays air.
+setblock "12 64 78 minecraft:stone"
+setblock "12 64 79 morered:red_alloy_wire[north=true]"
+setblock "12 65 79 minecraft:stone"
+ctl wait 4
+break_wire 12 65 79
+ctl wait 6
+expect_state_has 12 64 79 "north=true"
+expect_air 12 65 79
+echo "neighborChanged materialisation: the corner cell refilled, the no-diagonal cell stayed air"
+ctl command "execute in minecraft:the_end run tp @s 3.5 64 3.5" >/dev/null
+ctl wait 2
+
 echo "== all 64 wire states are accepted (6 interior faces) =="
 count=0
 for down in false true; do
@@ -854,11 +1308,19 @@ for down in false true; do
 done
 echo "accepted $count cable states"
 [ "$count" = 64 ] || { echo "FAIL: expected 64 cable states, set $count" >&2; exit 1; }
-setblock "5 64 4 morered:bundled_network_cable[down=true,east=true]"
+# The round-trip read is taken on a clean cell: the sweep leaves forced,
+# unsupported states and their queued work at (5,64,4), and a run has read
+# air there after the final setblock (the Rust package was unchanged; the
+# sweep's own residue races the read). Its two subwires get real supports,
+# because the cable solve prunes an unsupported subwire. A specific state
+# that cannot be placed and read back still fails here.
+setblock "5 63 6 minecraft:stone"
+setblock "6 64 6 minecraft:stone"
+setblock "5 64 6 morered:bundled_network_cable[down=true,east=true]"
 ctl wait 2
-expect_state_has 5 64 4 "down=true"
-expect_state_has 5 64 4 "east=true"
-expect_state_has 5 64 4 "north=false"
+expect_state_has 5 64 6 "down=true"
+expect_state_has 5 64 6 "east=true"
+expect_state_has 5 64 6 "north=false"
 
 echo "== all 16 bundled cable relay channel states are accepted =="
 count=0
@@ -1125,13 +1587,14 @@ esac
 CREATIVE=$(find "$SCRATCH/.horizon-cache/mod-content" -name creative-inventory.json 2>/dev/null | head -1)
 if [ -n "$CREATIVE" ] && [ -f "$CREATIVE" ]; then
     for item in bitwise_diode bitwise_not_gate bitwise_and_gate bitwise_or_gate bitwise_xor_gate bitwise_xnor_gate \
-        redwire_post redwire_post_plate redwire_post_relay_plate redwire_spool; do
+        redwire_post redwire_post_plate redwire_post_relay_plate redwire_spool \
+        bundled_cable_post bundled_cable_spool; do
         grep -q "morered:$item" "$CREATIVE" || {
             echo "FAIL: the creative tab does not list morered:$item" >&2
             exit 1
         }
     done
-    echo "creative tab lists the six bitwise plates and the four post/spool items"
+    echo "creative tab lists the six bitwise plates and the six post/spool items"
 else
     echo "FAIL: no creative-inventory.json in the content cache" >&2
     exit 1
@@ -1142,8 +1605,8 @@ echo "== wire posts: two posts 10 apart, a source at the near post's support =="
 # attachment side), post B on stone 10 blocks away, and the unlinked post C is
 # the control. A plain post emits on the face away from its support, so the
 # lamps sit above the posts.
-ctl command "execute in minecraft:the_end run fill -2 63 48 14 63 52 minecraft:stone"
-ctl command "execute in minecraft:the_end run fill -2 64 48 14 68 52 minecraft:air"
+ctl command "execute in minecraft:the_end run fill -2 63 48 34 63 52 minecraft:stone"
+ctl command "execute in minecraft:the_end run fill -2 64 48 34 68 52 minecraft:air"
 setblock "0 64 50 minecraft:redstone_block"
 setblock "10 64 50 minecraft:stone"
 setblock "5 64 51 minecraft:stone"
@@ -1235,6 +1698,11 @@ ctl wait 12
 expect_state_has 0 65 50 "power=14"
 expect_state_has 10 65 50 "power=13"
 expect_lamp_at 10 66 50 true
+# One frame of the proven scene: the lamp the assertion just read lit, above
+# the far post. Read-open by the agent; never committed.
+ctl look-at 10.5 66.5 50.5 >/dev/null
+ctl screenshot "$SHOT_DIR/wire-post-lamp.png" >/dev/null 2>&1 || true
+echo "  screenshot: wire-post-lamp.png (read-open by the agent, never committed)"
 
 echo "== wire posts: the empty plate carries the link but emits no vanilla signal =="
 setblock "2 64 49 minecraft:redstone_block"
@@ -1272,6 +1740,86 @@ ctl wait 12
 expect_state_has 4 65 47 "power=0"
 expect_lamp_at 4 65 46 false
 
+echo "== wire posts: the spool wears on a link, refuses through a block, breaks at its limit =="
+# `WireSpoolItem.onUseOnPost`: one `hurtAndBreak(1)` per made link, none on a
+# cut or on a refused (interrupted) link, and the link is made before the wear
+# can break a spool at its last point. Posts at 20 and 30 (10 apart) are the
+# pair; the stone at 25 sits on the straight wire between them.
+setblock "20 64 50 minecraft:stone"
+setblock "30 64 50 minecraft:stone"
+setblock "20 65 50 morered:redwire_post[facing=down,power=0]"
+setblock "30 65 50 morered:redwire_post[facing=down,power=0]"
+ctl wait 8
+ctl command "gamemode survival @s" >/dev/null
+ctl command "clear @s" >/dev/null
+ctl give morered:redwire_spool 1 >/dev/null
+ctl wait 2
+selected_reply=$(ctl select morered:redwire_spool)
+echo "selected: $selected_reply"
+tp_to 20.5 65 51.5
+ctl wait 4
+interact_at 20 65 50 south
+ctl wait 4
+tp_to 30.5 65 51.5
+ctl wait 4
+interact_at 30 65 50 south
+ctl wait 12
+expect_post_links 20 65 50 "10, 0, 0"
+expect_post_links 30 65 50 "-10, 0, 0"
+expect_selected_damage 1
+# Counterfactual: an already linked pair clicked again is a cut, which wears
+# nothing.
+tp_to 20.5 65 51.5
+ctl wait 4
+interact_at 20 65 50 south
+ctl wait 4
+tp_to 30.5 65 51.5
+ctl wait 4
+interact_at 30 65 50 south
+ctl wait 12
+expect_post_unlinked 20 65 50 "10, 0, 0"
+expect_selected_damage 1
+# A block on the sagging wire refuses the link (no connections on either side)
+# and leaves the damage alone: upstream clears the stored post and never
+# reaches `hurtAndBreak`.
+setblock "25 65 50 minecraft:stone"
+tp_to 20.5 65 51.5
+ctl wait 4
+interact_at 20 65 50 south
+ctl wait 4
+tp_to 30.5 65 51.5
+ctl wait 4
+interact_at 30 65 50 south
+ctl wait 12
+expect_post_unlinked 20 65 50 "10, 0, 0"
+expect_post_unlinked 30 65 50 "-10, 0, 0"
+expect_selected_damage 1
+setblock "25 65 50 minecraft:air"
+# A spool one point short of its maximum breaks on the next link, and the link
+# is still made: upstream connects first, then `hurtAndBreak`.
+ctl command "clear @s" >/dev/null
+ctl command "give @s morered:redwire_spool[minecraft:damage=63] 1" >/dev/null
+ctl wait 2
+selected_reply=$(ctl select morered:redwire_spool)
+echo "selected: $selected_reply"
+tp_to 20.5 65 51.5
+ctl wait 4
+interact_at 20 65 50 south
+ctl wait 4
+tp_to 30.5 65 51.5
+ctl wait 4
+interact_at 30 65 50 south
+ctl wait 12
+expect_post_links 20 65 50 "10, 0, 0"
+expect_post_links 30 65 50 "-10, 0, 0"
+expect_no_selected_spool
+if [ "$SELFTEST" = 1 ]; then
+    echo "(selftest, must fail): the worn-out spool is asserted still held"
+    expect_selected_damage 1
+fi
+ctl command "gamemode creative @s" >/dev/null
+ctl command "clear @s" >/dev/null
+
 echo "== wire posts: all 96 states of the plain post are accepted =="
 post_count=0
 for facing in down up north south west east; do
@@ -1296,10 +1844,13 @@ setblock "8 63 50 minecraft:air"
 setblock "8 64 49 minecraft:stone"
 ctl tp 8.5 65 51.5
 ctl wait 4
+# A full hotbar would push the post into the main inventory, where `select`
+# does not look (the known placement phase fragility): start empty.
+ctl command "clear @s" >/dev/null
 ctl give morered:redwire_post 1 >/dev/null
 ctl wait 4
-ctl select morered:redwire_post >/dev/null
-place_reply=$(ctl place 8 64 50 --item morered:redwire_post)
+ctl select morered:redwire_post >/dev/null || fail "select redwire_post"
+place_reply=$(ctl place 8 64 50 --item morered:redwire_post 2>&1) || fail "place: $place_reply"
 echo "$place_reply" | jq -c '{ok,block,changed}'
 ctl wait 3
 expect_state_has 8 64 50 "facing=north"
@@ -1319,6 +1870,116 @@ case "$whence" in
         echo "gave morered:redwire_spool 1" ;;
     *) echo "FAIL: give morered:redwire_spool answered: $whence" >&2; exit 1 ;;
 esac
+for item in bundled_cable_post bundled_cable_spool; do
+    whence=$(ctl give "morered:$item" 1 2>&1 || true)
+    case "$whence" in
+        *'"given":1'* | *"Gave 1"*) echo "gave morered:$item 1" ;;
+        *) echo "FAIL: give morered:$item answered: $whence" >&2; exit 1 ;;
+    esac
+done
+
+echo "== bundled cable post: a cable channel steps down into the post and along a link =="
+# The channel-carrying post family: `BundledCablePostBlockEntity` stores a
+# `byte[16] power`, reads a neighbouring bundled cable (one step down, the
+# relay plate's upstream neighbour rule) and every linked post (one more
+# step), and emits no vanilla signal. Its spool is the same item class over
+# `#morered:bundled_cable_posts`. New band z=89..96.
+ctl command "execute in minecraft:the_end run fill -2 63 89 9 63 96 minecraft:stone"
+ctl command "execute in minecraft:the_end run fill -2 64 89 9 68 96 minecraft:air"
+ctl command "execute in minecraft:the_end run fill 1 64 90 3 64 90 minecraft:stone"
+setblock "1 64 91 minecraft:stone"
+setblock "1 64 93 minecraft:stone"
+# The lamps first: a vanilla lamp re-reads on a neighbour update.
+setblock "2 66 93 minecraft:redstone_lamp"
+setblock "0 66 93 minecraft:redstone_lamp"
+# The source: a channel-3 relay under a redstone block seeds the cable line.
+setblock "0 65 90 morered:bundled_cable_relay_plate[channel=3]"
+setblock "0 66 90 minecraft:redstone_block"
+setblock "1 65 90 morered:bundled_network_cable[down=true]"
+setblock "2 65 90 morered:bundled_network_cable[down=true]"
+setblock "3 65 90 morered:bundled_network_cable[down=true]"
+# Post A reads cable 1 on its north face; post B is its link target and drives
+# the channel-3 probe relay, with a channel-5 relay as the isolation control.
+setblock "1 65 91 morered:bundled_cable_post[facing=down]"
+setblock "1 65 93 morered:bundled_cable_post[facing=down]"
+setblock "2 65 93 morered:bundled_cable_relay_plate[channel=3]"
+setblock "0 65 93 morered:bundled_cable_relay_plate[channel=5]"
+ctl wait 14
+expect_cable_power 1 65 90 down 3 29
+expect_cable_power 2 65 90 down 3 28
+expect_bundled_post_power 1 65 91 3 28
+expect_bundled_post_power 1 65 93 3 0
+expect_lamp_at 2 66 93 false
+expect_lamp_at 0 66 93 false
+
+echo "== bundled cable post: the bundled spool links the two posts (one more step) =="
+# Survival: a creative player's spool takes no wear (upstream's `hurtAndBreak`).
+ctl command "gamemode survival @s" >/dev/null
+ctl command "clear @s" >/dev/null
+ctl give morered:bundled_cable_spool 1 >/dev/null
+ctl wait 4
+selected_reply=$(ctl select morered:bundled_cable_spool)
+echo "selected: $selected_reply"
+tp_to 1.5 65 92.5
+ctl wait 4
+interact_at 1 65 91 south
+ctl wait 4
+tp_to 1.5 65 94.5
+ctl wait 4
+interact_at 1 65 93 south
+ctl wait 14
+expect_post_links 1 65 91 "0, 0, 2"
+expect_post_links 1 65 93 "0, 0, -2"
+expect_bundled_post_power 1 65 93 3 27
+expect_lamp_at 2 66 93 true
+expect_bundled_post_power 1 65 93 5 0
+expect_lamp_at 0 66 93 false
+expect_selected_damage 1
+ctl command "gamemode creative @s" >/dev/null
+# One frame of the proven scene: the channel-3 relay lamp the assertion read lit,
+# seen from the side (the relay under it is a full cube and hides it from below).
+tp_to 3.5 64 93.5
+ctl wait 2
+ctl look-at 2.5 66.5 93.5 >/dev/null
+ctl screenshot "$SHOT_DIR/bundled-post-lamp.png" >/dev/null 2>&1 || true
+echo "  screenshot: bundled-post-lamp.png (read-open by the agent, never committed)"
+
+echo "== bundled cable post: removing the source drains the post chain =="
+setblock "0 66 90 minecraft:stone"
+ctl wait 14
+expect_bundled_post_power 1 65 91 3 0
+expect_bundled_post_power 1 65 93 3 0
+expect_lamp_at 2 66 93 false
+setblock "0 66 90 minecraft:redstone_block"
+ctl wait 14
+expect_bundled_post_power 1 65 91 3 28
+expect_bundled_post_power 1 65 93 3 27
+expect_lamp_at 2 66 93 true
+
+echo "== bundled cable post: cutting the link darkens the far post =="
+tp_to 1.5 65 92.5
+ctl wait 4
+interact_at 1 65 91 south
+ctl wait 4
+tp_to 1.5 65 94.5
+ctl wait 4
+interact_at 1 65 93 south
+ctl wait 14
+expect_post_unlinked 1 65 91 "0, 0, 2"
+expect_bundled_post_power 1 65 93 3 0
+expect_lamp_at 2 66 93 false
+
+echo "== bundled cable post: all six attachment states are accepted =="
+count=0
+for facing in down up north south west east; do
+    setblock "7 65 90 morered:bundled_cable_post[facing=$facing]"
+    count=$((count + 1))
+done
+echo "accepted $count bundled post states"
+[ "$count" = 6 ] || { echo "FAIL: expected 6 bundled post states, set $count" >&2; exit 1; }
+setblock "7 65 90 morered:bundled_cable_post[facing=east]"
+ctl wait 3
+expect_state_has 7 65 90 "facing=east"
 
 echo "== coloured cable: a red line lights its lamp =="
 # 16 dyed cables are 16 blocks (the dye is the block id, not a state); a red
@@ -1420,30 +2081,26 @@ ctl give morered:bitwise_and_gate 1 >/dev/null
 ctl give morered:not_gate 1 >/dev/null
 ctl wait 4
 # Floor, east quadrant: facing=down (support below), rotation=1 (output east).
-ctl tp 0.5 64 62.5
-ctl wait 2
+tp_to 0.5 64 62.5
+ctl wait 4
 ctl select morered:and_gate >/dev/null
 yaw_south=$(ctl look-at 0.85 64.0 60.5 | jq -r '.yaw')
-ctl mouse right click >/dev/null
-ctl wait 4
+right_click_block 0 63 60 0.85 64.0 60.5
 expect_state_has 0 64 60 "facing=down"
 expect_state_has 0 64 60 "rotation=1"
 # The same floor, the west quadrant: rotation=3 (same yaw, other quadrant).
-ctl tp 1.5 64 62.5
-ctl wait 2
-ctl select morered:and_gate >/dev/null
-ctl look-at 1.15 64.0 60.5 >/dev/null
-ctl mouse right click >/dev/null
+tp_to 1.5 64 62.5
 ctl wait 4
+ctl select morered:and_gate >/dev/null
+right_click_block 1 63 60 1.15 64.0 60.5
 expect_state_has 1 64 60 "facing=down"
 expect_state_has 1 64 60 "rotation=3"
 # Yaw control: the same west quadrant clicked from the other side of the cell.
-ctl tp 2.5 64 58.0
-ctl wait 2
+tp_to 2.5 64 58.0
+ctl wait 4
 ctl select morered:and_gate >/dev/null
 yaw_north=$(ctl look-at 2.15 64.0 60.5 | jq -r '.yaw')
-ctl mouse right click >/dev/null
-ctl wait 4
+right_click_block 2 63 60 2.15 64.0 60.5
 expect_state_has 2 64 60 "facing=down"
 expect_state_has 2 64 60 "rotation=3"
 yaw_turn=$(awk -v a="$yaw_south" -v b="$yaw_north" 'BEGIN { d = a - b; if (d < 0) d = -d; d = d % 360; if (d > 180) d = 360 - d; printf "%.1f", d }')
@@ -1459,38 +2116,30 @@ setblock "5 64 60 minecraft:stone"
 setblock "8 68 60 minecraft:stone"
 setblock "10 64 60 minecraft:stone"
 ctl wait 2
-ctl tp 4.5 64 58.0
-ctl wait 2
-ctl select morered:and_gate >/dev/null
-ctl look-at 4.5 64.9 60.0 >/dev/null
-ctl mouse right click >/dev/null
+tp_to 4.5 64 58.0
 ctl wait 4
+ctl select morered:and_gate >/dev/null
+right_click_block 4 64 60 4.5 64.9 60.0
 expect_state_has 4 64 59 "facing=south"
 expect_state_has 4 64 59 "rotation=0"
-ctl tp 5.5 64 62.5
-ctl wait 2
-ctl select morered:and_gate >/dev/null
-ctl look-at 5.5 64.1 61.0 >/dev/null
-ctl mouse right click >/dev/null
+tp_to 5.5 64 62.5
 ctl wait 4
+ctl select morered:and_gate >/dev/null
+right_click_block 5 64 60 5.5 64.1 61.0
 expect_state_has 5 64 61 "facing=north"
 expect_state_has 5 64 61 "rotation=2"
 # Ceiling: the support's bottom face, west quadrant -> facing=up, rotation=1.
-ctl tp 8.5 64 62.5
-ctl wait 2
-ctl select morered:and_gate >/dev/null
-ctl look-at 8.15 68.0 60.5 >/dev/null
-ctl mouse right click >/dev/null
+tp_to 8.5 64 62.5
 ctl wait 4
+ctl select morered:and_gate >/dev/null
+right_click_block 8 68 60 8.15 68.0 60.5
 expect_state_has 8 67 60 "facing=up"
 expect_state_has 8 67 60 "rotation=1"
 # A bitwise plate inherits `PlateBlock.getStateForPlacement` too.
-ctl tp 10.5 64 62.5
-ctl wait 2
-ctl select morered:bitwise_and_gate >/dev/null
-ctl look-at 10.5 64.1 61.0 >/dev/null
-ctl mouse right click >/dev/null
+tp_to 10.5 64 62.5
 ctl wait 4
+ctl select morered:bitwise_and_gate >/dev/null
+right_click_block 10 64 60 10.5 64.1 61.0
 expect_state_has 10 64 61 "facing=north"
 expect_state_has 10 64 61 "rotation=2"
 
@@ -1503,14 +2152,14 @@ echo "== plate rod rotation: a wooden rod turns the plate a quarter turn =="
 setblock "7 64 60 minecraft:stone"
 setblock "6 64 59 minecraft:redstone_lamp"
 ctl wait 2
-ctl tp 7.5 64 58.0
-ctl wait 2
+tp_to 7.5 64 58.0
+ctl wait 4
 ctl select morered:not_gate >/dev/null
-ctl look-at 7.5 64.9 60.0 >/dev/null
-ctl mouse right click >/dev/null
-ctl wait 6
+right_click_block 7 64 60 7.5 64.9 60.0
+ctl wait 2
 expect_state_has 7 64 59 "facing=south"
 expect_state_has 7 64 59 "rotation=0"
+ctl wait 2
 expect_lamp_at 6 64 59 false
 # Control: coal is not a wooden rod, so the click changes nothing. The item
 # goes into hotbar slot 1 (`give` lands in the main inventory once the hotbar
@@ -1519,41 +2168,50 @@ ctl command "item replace entity @s hotbar.0 with minecraft:coal 1" >/dev/null
 ctl wait 2
 ctl select 1
 ctl look-at 7.5 64.5 59.875
+ctl wait 2
 ctl mouse right click
 ctl wait 4
 expect_state_has 7 64 59 "rotation=0"
+ctl wait 2
 expect_lamp_at 6 64 59 false
 # A wooden rod: rotation 1, output west, so the west lamp lights.
 ctl command "item replace entity @s hotbar.0 with minecraft:stick 1" >/dev/null
 ctl wait 2
 ctl select 1
 ctl look-at 7.5 64.5 59.875
+ctl wait 2
 ctl mouse right click
 ctl wait 4
 expect_state_has 7 64 59 "rotation=1"
+ctl wait 2
 expect_lamp_at 6 64 59 true
 # Rotation 2 points down into the floor: the lamp goes dark.
+ctl look-at 7.5 64.5 59.875
+ctl wait 2
 ctl mouse right click >/dev/null
 ctl wait 4
 expect_state_has 7 64 59 "rotation=2"
+ctl wait 2
 expect_lamp_at 6 64 59 false
 # Rotation 3 points east (no lamp there), then 0 wraps back to up.
+ctl look-at 7.5 64.5 59.875
+ctl wait 2
 ctl mouse right click >/dev/null
 ctl wait 4
 expect_state_has 7 64 59 "rotation=3"
+ctl look-at 7.5 64.5 59.875
+ctl wait 2
 ctl mouse right click >/dev/null
 ctl wait 4
 expect_state_has 7 64 59 "rotation=0"
+ctl wait 2
 expect_lamp_at 6 64 59 false
 
-echo "== drops: a broken wire gives one item per attached subwire =="
+echo "== left click: a non-wire block still mines, a wire is dismantled =="
 ctl command "gamemode survival @s" >/dev/null
 ctl command "clear @s" >/dev/null
 ctl command "execute in minecraft:the_end run fill 28 63 28 34 63 32 minecraft:stone" >/dev/null
 ctl command "execute in minecraft:the_end run fill 28 64 28 34 67 32 minecraft:air" >/dev/null
-ctl command "execute in minecraft:the_end run setblock 30 64 29 minecraft:stone" >/dev/null
-ctl command "execute in minecraft:the_end run setblock 31 64 30 minecraft:stone" >/dev/null
-ctl command "execute in minecraft:the_end run setblock 30 64 30 morered:red_alloy_wire[axis=y,down=true,up=false,north=true,south=false,west=false,east=true]" >/dev/null
 # Teleport after the floor exists: a player put at y=64 before the fill falls
 # through the missing floor and ends up below it (measured: y=62).
 ctl command "execute in minecraft:the_end run tp @s 30.5 64 31.5" >/dev/null
@@ -1570,36 +2228,10 @@ drops_of() { # drops_of ITEM: picked up plus still on the ground
         | jq --arg item "$1" '[.entities[] | select(.kind == "item" and .item.item == $item) | .item.count] | add // 0')
     echo $((held + ground))
 }
-ctl command "clear @s" >/dev/null
-break_wire 30 64 30
-ctl wait 3
-n=$(drops_of morered:red_alloy_wire)
-[ "$n" -eq 3 ] || fail "a 3-subwire wire dropped $n, expected a stack of 3"
-echo "a 3-subwire wire dropped a stack of 3"
-ctl command "kill @e[type=minecraft:item]" >/dev/null
-ctl command "clear @s" >/dev/null
-ctl command "execute in minecraft:the_end run setblock 30 64 29 minecraft:air" >/dev/null
-ctl command "execute in minecraft:the_end run setblock 30 64 30 morered:red_alloy_wire[axis=y,down=true,up=false,north=false,south=false,west=false,east=false]" >/dev/null
-ctl wait 6
-break_wire 30 64 30
-ctl wait 3
-n=$(drops_of morered:red_alloy_wire)
-[ "$n" -eq 1 ] || fail "a 1-subwire wire dropped $n, expected a single item"
-echo "a 1-subwire wire dropped a single item"
-# Differential: the vanilla loot table always drops one item, so a wire with no
-# subwires proves the state-derived count (it must drop nothing). A plain dirt
-# block in the same cell proves the hook leaves non-wire drops alone.
-ctl command "kill @e[type=minecraft:item]" >/dev/null
-ctl command "clear @s" >/dev/null
-ctl command "execute in minecraft:the_end run setblock 30 64 30 morered:red_alloy_wire[axis=y,down=false,up=false,north=false,south=false,west=false,east=false]" >/dev/null
-ctl wait 6
-break_wire 30 64 30
-ctl wait 3
-n=$(ctl entities 48 item | jq '[.entities[] | select(.kind == "item")] | length')
-[ "$n" -eq 0 ] || fail "an empty wire dropped $n item entities"
-[ "$(ctl inventory | jq -r '.counts["morered:red_alloy_wire"] // 0')" -eq 0 ] \
-    || fail "an empty wire left a wire in the inventory"
-echo "an empty wire dropped nothing"
+# A left click on a block that is not a wire is left to the game: the dirt is
+# mined and drops. A wire's click is cancelled and clears one subwire instead
+# (the next phase); the whole-block wire loot path this phase used to prove is
+# no longer reachable from a player click, which notes.md records.
 ctl command "execute in minecraft:the_end run setblock 30 64 30 minecraft:dirt" >/dev/null
 ctl wait 2
 break_wire 30 64 30
@@ -1607,6 +2239,318 @@ ctl wait 3
 n=$(drops_of minecraft:dirt)
 [ "$n" -eq 1 ] || fail "the dirt control dropped $n, expected one"
 echo "the dirt control still dropped one item"
+ctl command "gamemode creative @s" >/dev/null
+ctl wait 2
+
+echo "== segment destroy: a left click clears the clicked subwire and drops one item =="
+# Upstream cancels every left click on a wire and destroys one subwire instead,
+# so the click is the only way to remove one. The packet carries the face the
+# crosshair hit; the port clears the named face (More Red's own client would
+# send the opposite of the interior face, but a Horizon client sends what it
+# aimed at; recorded in notes.md).
+ctl command "gamemode survival @s" >/dev/null
+ctl command "clear @s" >/dev/null
+ctl command "kill @e[type=minecraft:item]" >/dev/null
+# axis=y is the bottom 2-px slab: aim low on the east face so the ray enters
+# it. No support is placed east: a `/setblock` subwire stays until a neighbour
+# change prunes it, and a stone there would block the aim ray.
+ctl command "execute in minecraft:the_end run setblock 30 64 29 minecraft:stone" >/dev/null
+ctl command "execute in minecraft:the_end run setblock 30 64 30 morered:red_alloy_wire[axis=y,down=true,up=false,north=true,south=false,west=false,east=true]" >/dev/null
+tp_to 32.5 64 30.5
+ctl wait 6
+echo "  crosshair: $(ctl looking-at | jq -c . 2>/dev/null)"
+click_on_block 30 64 30 30.99 64.06 30.5
+ctl wait 4
+expect_state_has 30 64 30 "east=false"
+expect_state_has 30 64 30 "down=true"
+expect_state_has 30 64 30 "north=true"
+n=$(drops_of morered:red_alloy_wire)
+[ "$n" -eq 1 ] || fail "a left click on one subwire dropped $n wire items, expected one"
+echo "a left click on the east face cleared east, kept down and north, and dropped one wire"
+# Counterfactual: the same click with east already gone changes nothing. The
+# drop is cleared first so the item entity cannot sit in the aim ray.
+ctl command "kill @e[type=minecraft:item]" >/dev/null
+ctl command "clear @s" >/dev/null
+click_on_block 30 64 30 30.99 64.06 30.5
+ctl wait 4
+expect_state_has 30 64 30 "east=false"
+expect_state_has 30 64 30 "north=true"
+n=$(drops_of morered:red_alloy_wire)
+[ "$n" -eq 0 ] || fail "a click with no subwire on that face dropped $n items"
+echo "a click on a face with no subwire left the wire and dropped nothing"
+# Creative passes dropItems=false upstream: the state clears, nothing drops.
+ctl command "kill @e[type=minecraft:item]" >/dev/null
+ctl command "clear @s" >/dev/null
+ctl command "gamemode creative @s" >/dev/null
+ctl command "execute in minecraft:the_end run setblock 30 64 30 morered:red_alloy_wire[axis=y,down=true,up=false,north=true,south=false,west=false,east=true]" >/dev/null
+ctl wait 4
+click_on_block 30 64 30 30.99 64.06 30.5
+ctl wait 4
+expect_state_has 30 64 30 "east=false"
+n=$(drops_of morered:red_alloy_wire)
+[ "$n" -eq 0 ] || fail "a creative click dropped $n items"
+echo "a creative click cleared the subwire and dropped nothing"
+# The coloured cables are the same AbstractWireBlock family.
+ctl command "gamemode survival @s" >/dev/null
+ctl command "clear @s" >/dev/null
+ctl command "kill @e[type=minecraft:item]" >/dev/null
+ctl command "execute in minecraft:the_end run setblock 30 64 30 morered:red_network_cable[axis=y,down=true,up=false,north=true,south=false,west=false,east=true]" >/dev/null
+ctl wait 4
+click_on_block 30 64 30 30.99 64.06 30.5
+ctl wait 4
+expect_state_has 30 64 30 "east=false"
+n=$(drops_of morered:red_network_cable)
+[ "$n" -eq 1 ] || fail "a left click on a coloured cable dropped $n, expected one"
+echo "a coloured cable follows the same per-segment rule"
+ctl command "gamemode creative @s" >/dev/null
+ctl wait 2
+
+echo "== soldering table: the recipe list selects every carried recipe, assembles and consumes =="
+# The table at (44,64,70) with its own menu: one result slot backed by the block
+# entity's container, then the player's 36. The soldering recipes come from the
+# package's data (morered:soldering, read by the port itself); the screen lists
+# them as buttons (sorted by result id) and a button press selects one.
+ctl command "execute in minecraft:the_end run fill 40 63 66 48 63 74 minecraft:stone" >/dev/null
+ctl command "execute in minecraft:the_end run fill 40 64 66 48 67 74 minecraft:air" >/dev/null
+ctl command "execute in minecraft:the_end run setblock 44 64 70 morered:soldering_table" >/dev/null
+tp_to 44.5 64 71.5
+ctl wait 8
+ctl command "gamemode creative @s" >/dev/null
+ctl command "clear @s" >/dev/null
+ctl wait 2
+# The screen's list order is the port's selection order: result item id,
+# byte-sorted (upstream sorts by the result's description id; the ids carry the
+# same order and both sides compute them).
+SOLDERING_IDS=$(for f in "$PORT"/data/morered/recipe/*_from_soldering.json; do
+    python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["result"]["id"])' "$f"
+done | LC_ALL=C sort)
+SOLDERING_COUNT=$(printf '%s\n' "$SOLDERING_IDS" | wc -l)
+soldering_button() { # id -> zero-based button index
+    local line
+    line=$(printf '%s\n' "$SOLDERING_IDS" | grep -n -x -F "$1" | cut -d: -f1) \
+        || fail "no soldering recipe makes $1"
+    echo $(( line - 1 ))
+}
+[ "$SOLDERING_COUNT" -eq 25 ] || fail "expected 25 carried soldering recipes, found $SOLDERING_COUNT"
+# An inventory that pays for every recipe: the sweep below proves each button.
+ctl command "give @s morered:stone_plate 8" >/dev/null
+ctl command "give @s minecraft:redstone 64" >/dev/null
+ctl command "give @s minecraft:quartz 8" >/dev/null
+ctl command "give @s morered:bundled_network_cable 8" >/dev/null
+ctl command "give @s minecraft:iron_ingot 8" >/dev/null
+ctl command "give @s morered:red_alloy_ingot 8" >/dev/null
+ctl wait 4
+# An empty hand opens the table; a held item would try to place on it.
+ctl select 9 >/dev/null
+ctl wait 2
+ctl look-at-block 44 64 70 >/dev/null
+ctl interact 44 64 70 >/dev/null
+ctl wait 6
+ctl screen | jq -e '.slots' >/dev/null || fail "the soldering table did not open a menu"
+result_item=$(ctl screen | jq -r '[.slots[] | select(.slot == 300)][0].item // empty')
+[ -z "$result_item" ] || fail "the soldering result slot showed '$result_item' before a recipe was chosen"
+echo "  opened with no recipe chosen: the result slot is empty"
+# The screen origin: the result slot's widget sits at the port's (220,38).
+ui=$(ctl ui)
+rect=$(jq -c '[.widgets[] | select(.id == "slot-300") | .bounds][0]' <<<"$ui")
+[ "$rect" != null ] || fail "the soldering screen has no slot-300 widget"
+ox=$(jq -r '.[0] - 220' <<<"$rect")
+oy=$(jq -r '.[1] - 38' <<<"$rect")
+soldering_click() { # button index: the port's 4-column grid, 22x16 at 4,17 step 24,18
+    local col row
+    col=$(( $1 % 4 ))
+    row=$(( $1 / 4 ))
+    ctl click-at "$(python3 -c "print(int($ox + 4 + 24*$col + 11))")" \
+        "$(python3 -c "print(int($oy + 17 + 18*$row + 8))")" >/dev/null
+    ctl wait 6
+}
+soldering_result() { ctl screen | jq -r '[.slots[] | select(.slot == 300)][0].item // empty'; }
+# Every carried recipe is selected by its own button: this inventory pays for
+# all of them, so each button must show its own result, in the list order.
+index=0
+while IFS= read -r id; do
+    soldering_click "$index"
+    shown=$(soldering_result)
+    [ "$shown" = "$id" ] || fail "button $index showed '$shown', expected $id"
+    index=$(( index + 1 ))
+done <<< "$SOLDERING_IDS"
+echo "  all $SOLDERING_COUNT buttons select their own recipe"
+# One recipe taken: the table consumes the selected recipe's ingredients.
+ctl command "clear @s" >/dev/null
+ctl command "give @s morered:stone_plate 1" >/dev/null
+ctl command "give @s minecraft:redstone 3" >/dev/null
+ctl wait 4
+soldering_click "$(soldering_button morered:latch)"
+shown=$(soldering_result)
+[ "$shown" = "morered:latch" ] || fail "the latch button showed '$shown'"
+# A different button shows a different recipe (not the auto-selected first one).
+soldering_click "$(soldering_button morered:diode)"
+shown=$(soldering_result)
+[ "$shown" = "morered:diode" ] || fail "the diode button showed '$shown'"
+# A recipe this inventory cannot pay for leaves no result.
+soldering_click "$(soldering_button morered:and_gate)"
+shown=$(soldering_result)
+[ -z "$shown" ] || fail "an unpayable recipe showed '$shown'"
+# Back to the latch: take it and assert both ingredients were consumed.
+soldering_click "$(soldering_button morered:latch)"
+echo "  container slots: $(ctl screen | jq -c '[.slots[] | select(.slot >= 300)]')"
+ctl screenshot "$SHOT_DIR/soldering-result.png" >/dev/null 2>&1 || true
+echo "  screenshot: soldering-result.png (read-open by the agent, never committed)"
+ctl click-slot 300 shift >/dev/null
+ctl wait 6
+latch=$(ctl inventory | jq -r '.counts["morered:latch"] // 0')
+slab=$(ctl inventory | jq -r '.counts["morered:stone_plate"] // 0')
+red=$(ctl inventory | jq -r '.counts["minecraft:redstone"] // 0')
+[ "$latch" -eq 1 ] || fail "the soldered latch reached the inventory as $latch, expected 1"
+[ "$slab" -eq 0 ] || fail "the quarter slab was not consumed ($slab left)"
+[ "$red" -eq 0 ] || fail "the three redstone were not consumed ($red left)"
+echo "  took 1 morered:latch: the quarter slab and three redstone are consumed"
+# The bundled cable post recipe still assembles from its own ingredients.
+ctl command "give @s morered:bundled_network_cable 1" >/dev/null
+ctl command "give @s minecraft:iron_ingot 1" >/dev/null
+ctl wait 4
+soldering_click "$(soldering_button morered:bundled_cable_post)"
+shown=$(soldering_result)
+[ "$shown" = "morered:bundled_cable_post" ] || fail "the bundled cable post button showed '$shown'"
+ctl click-slot 300 shift >/dev/null
+ctl wait 6
+post=$(ctl inventory | jq -r '.counts["morered:bundled_cable_post"] // 0')
+cable=$(ctl inventory | jq -r '.counts["morered:bundled_network_cable"] // 0')
+iron=$(ctl inventory | jq -r '.counts["minecraft:iron_ingot"] // 0')
+[ "$post" -eq 1 ] || fail "the soldered post reached the inventory as $post, expected 1"
+[ "$cable" -eq 0 ] || fail "the bundled cable was not consumed ($cable left)"
+[ "$iron" -eq 0 ] || fail "the iron ingot was not consumed ($iron left)"
+echo "  took 1 morered:bundled_cable_post: both ingredients are consumed"
+# The hexidecrubrometer recipe also assembles from its own ingredients
+# (`hexidecrubrometer_from_soldering`: 8 quarter slabs, 9 redstone, 4 quartz).
+ctl command "give @s morered:stone_plate 8" >/dev/null
+ctl command "give @s minecraft:redstone 9" >/dev/null
+ctl command "give @s minecraft:quartz 4" >/dev/null
+ctl wait 4
+soldering_click "$(soldering_button morered:hexidecrubrometer)"
+shown=$(soldering_result)
+[ "$shown" = "morered:hexidecrubrometer" ] || fail "the hexidecrubrometer button showed '$shown'"
+ctl click-slot 300 shift >/dev/null
+ctl wait 6
+hex=$(ctl inventory | jq -r '.counts["morered:hexidecrubrometer"] // 0')
+slab=$(ctl inventory | jq -r '.counts["morered:stone_plate"] // 0')
+red=$(ctl inventory | jq -r '.counts["minecraft:redstone"] // 0')
+quartz=$(ctl inventory | jq -r '.counts["minecraft:quartz"] // 0')
+[ "$hex" -eq 1 ] || fail "the soldered hexidecrubrometer reached the inventory as $hex, expected 1"
+[ "$slab" -eq 0 ] || fail "the eight quarter slabs were not consumed ($slab left)"
+[ "$red" -eq 0 ] || fail "the nine redstone were not consumed ($red left)"
+[ "$quartz" -eq 0 ] || fail "the four quartz were not consumed ($quartz left)"
+echo "  took 1 morered:hexidecrubrometer: eight quarter slabs, nine redstone and four quartz are consumed"
+# Counterfactual: a dirt inventory shows no result, and the click makes nothing.
+# (The taken latch stays in the inventory: the assertion is that no second one appears.)
+ctl close >/dev/null
+ctl wait 2
+ctl command "give @s minecraft:dirt 1" >/dev/null
+ctl wait 4
+ctl select 9 >/dev/null
+ctl wait 2
+ctl interact 44 64 70 >/dev/null
+ctl wait 6
+soldering_click "$(soldering_button morered:latch)"
+result_item=$(soldering_result)
+[ -z "$result_item" ] || fail "the dirt inventory yielded '$result_item'"
+ctl click-slot 300 shift >/dev/null 2>&1 || true
+ctl wait 4
+latch=$(ctl inventory | jq -r '.counts["morered:latch"] // 0')
+[ "$latch" -eq 1 ] || fail "the dirt click produced a second latch ($latch total)"
+echo "  dirt inventory: no result, and the result click made nothing"
+ctl close >/dev/null 2>&1 || true
+ctl wait 2
+
+echo "== carried crafting recipes: the post/spool, coloured-cable, bundled-cable, relay, gate-plate and stone-plate recipes craft in a real crafting table, and the stonecutting recipes cut at a real stonecutter =="
+python3 "$PORT/tools/craft_phase.py" --sock "$SOCK" --ctl "$CTL" --port "$PORT" \
+    --table 48 64 62 --stonecutter 50 64 60 --shot-dir "$SHOT_DIR"
+ctl command "gamemode creative @s" >/dev/null
+ctl wait 2
+
+echo "== hexidecrubrometer: the reading side's signal is displayed as a hex digit =="
+# `HexidecrubrometerBlock` (tag v1.21.1-6.0.0.3, commit 3bf5a8d): a floor display
+# reads DOWN, a ceiling display UP and a wall display from behind (the opposite of
+# `facing`); on place and on every neighbour change it writes the strongest of the
+# neighbour's `getSignal`, its analog output and a redstone wire's own POWER into
+# the 0..15 `power` property.
+ctl command "gamemode creative @s" >/dev/null
+ctl command "clear @s" >/dev/null
+ctl command "execute in minecraft:the_end run fill 56 63 76 70 63 96 minecraft:stone" >/dev/null
+ctl command "execute in minecraft:the_end run fill 56 64 76 70 68 96 minecraft:air" >/dev/null
+ctl wait 4
+# A wall display facing north reads its south side.
+setblock "60 64 80 morered:hexidecrubrometer[face=wall,facing=north,power=7]"
+ctl wait 3
+# No input yet: the first evaluation corrects the forced 7 to 0.
+expect_state_has 60 64 80 "power=0"
+setblock "60 64 81 minecraft:redstone_block"
+ctl wait 3
+expect_state_has 60 64 80 "power=15"
+setblock "60 64 81 minecraft:air"
+ctl wait 3
+expect_state_has 60 64 80 "power=0"
+# An eleven-wire line from a redstone block: the wire beside the display carries 5.
+for z in $(seq 81 91); do setblock "60 64 $z minecraft:redstone_wire"; done
+ctl wait 4
+# Differential: the same line without its source leaves the display at 0.
+expect_state_has 60 64 80 "power=0"
+setblock "60 64 92 minecraft:redstone_block"
+ctl wait 4
+expect_state_has 60 64 80 "power=5"
+# The frame: the lit display with its wire input, read-open by the agent.
+ctl tp 60.5 64 77.5
+ctl wait 3
+ctl look-at 60.5 64.5 80.5 >/dev/null
+ctl wait 2
+ctl screenshot "$SHOT_DIR/hexidecrubrometer.png" >/dev/null 2>&1 || true
+echo "  screenshot: hexidecrubrometer.png (read-open by the agent, never committed)"
+setblock "60 64 92 minecraft:air"
+ctl wait 4
+expect_state_has 60 64 80 "power=0"
+# The floor display reads down and the ceiling display up.
+setblock "64 64 80 morered:hexidecrubrometer[face=floor,facing=north,power=0]"
+setblock "64 63 80 minecraft:redstone_block"
+ctl wait 3
+expect_state_has 64 64 80 "face=floor"
+expect_state_has 64 64 80 "power=15"
+setblock "64 64 80 morered:hexidecrubrometer[face=ceiling,facing=north,power=0]"
+setblock "64 63 80 minecraft:air"
+setblock "64 65 80 minecraft:redstone_block"
+ctl wait 3
+expect_state_has 64 64 80 "face=ceiling"
+expect_state_has 64 64 80 "power=15"
+setblock "64 65 80 minecraft:air"
+ctl wait 3
+expect_state_has 64 64 80 "power=0"
+# Real placement: the display faces the player and attaches by the look.
+setblock "68 64 80 minecraft:stone"
+ctl tp 68.5 64 78.0
+ctl wait 4
+ctl give morered:hexidecrubrometer 4 >/dev/null
+ctl wait 4
+ctl select morered:hexidecrubrometer >/dev/null
+ctl look-at 68.5 64.9 80.0 >/dev/null
+ctl mouse right click >/dev/null
+ctl wait 4
+expect_state_has 68 64 79 "face=wall"
+expect_state_has 68 64 79 "facing=north"
+# All 192 states (3 faces x 4 facings x 16 powers) are accepted.
+hex_count=0
+for face in floor wall ceiling; do
+    for facing in north south west east; do
+        for power in $(seq 0 15); do
+            setblock "60 64 84 morered:hexidecrubrometer[face=$face,facing=$facing,power=$power]"
+            hex_count=$((hex_count + 1))
+        done
+    done
+done
+echo "accepted $hex_count hexidecrubrometer states"
+[ "$hex_count" = 192 ] || fail "expected 192 display states, set $hex_count"
+setblock "60 64 84 morered:hexidecrubrometer[face=ceiling,facing=west,power=11]"
+ctl wait 3
+expect_state_has 60 64 84 "face=ceiling"
+expect_state_has 60 64 84 "facing=west"
 ctl command "gamemode creative @s" >/dev/null
 ctl wait 2
 
@@ -1621,4 +2565,4 @@ if [ -n "$WARNINGS" ]; then
     cp "$WARNINGS" /tmp/opencode/morered-bundled-content-warnings.txt
 fi
 
-echo "PASS: AND all-three lit, A+C dark, removal dark, NOT inverted, OR by A, multiplexer selects C/A, latch sets/holds/resets with complementary output, both-high dark and held set, pulse arms/clears/not-held/re-arms with a diode differential, pulse drives a latch, 96 pulse states accepted, stone counterfactual dark, 3-wire line lights its lamp, wire power decays 29,10,2,1,0 along 32 wires, far lamp dark and near lamp lit, source removal and stone source dead, middle wire removed drops the far side, wire feeds a diode, wire reads a lever and a repeater, a removed support disconnects its subwire, placed wire attaches to the clicked face, 64 wire states accepted, a broken wire drops one item per subwire (3 for three subwires and nothing for an empty wire) while a dirt control still drops one, bundled cable: relay channel 3 lights its lamp, channel 5 dark, a vanilla lamp beside the cable dead, source and middle-cable removal dark, stone relay dark, 64 cable states and 16 relay states accepted, bitwise NOT inverts cable channel 1 (source on dark, source removed 30 and lit), a diode in the same wiring passes it, a vanilla lamp on the plate's output face is dead, bitwise AND/OR/XOR/XNOR per-channel truth tables with channel 5 isolation, stone bitwise counterfactual dark, 144 bitwise states accepted and input_b rejected, wire posts: a spool links two posts 10 apart, the near post stores 14 and the far post 13 with its lamp lit, an unlinked control stays dark, cutting the link darkens the far post, the source removal drains both, the empty plate carries the link but emits nothing, the relay plate reads and emits on its sides, 96 post states accepted, the post/spool items and tab resolve, coloured cable: a red line lights its lamp with the plain wire decay, a blue line beside it stays dark, blue with its own source lights its own lamp, a powered blue line does not feed an adjacent red line, cutting the blue line darkens only its far side, a removed source drains only its own dye, plate placement sets facing from the clicked face and rotation from the clicked quadrant (the same quadrant at a yaw 180 degrees away is identical), a wooden rod turns a plate through all four rotations and the west lamp follows"
+echo "PASS: AND all-three lit, A+C dark, removal dark, NOT inverted, OR by A, multiplexer selects C/A, latch sets/holds/resets with complementary output, both-high dark and held set, pulse arms/clears/not-held/re-arms with a diode differential, pulse drives a latch, the pulse clear survives a chunk unload (armed from B, unloaded 512 blocks away, cleared on return, no-unload control clears, stone control dark), 96 pulse states accepted, stone counterfactual dark, 3-wire line lights its lamp, wire power decays 29,10,2,1,0 along 32 wires, far lamp dark and near lamp lit, source removal and stone source dead, middle wire removed drops the far side, wire feeds a diode, wire reads a lever and a repeater, a removed support disconnects its subwire, placed wire attaches to the clicked face, a wire beside a cell that just became air refills it with an empty corner wire while a no-diagonal control stays air, the wire item adds a subwire to the wire beside a clicked sturdy face and keeps the existing ones (the item is consumed once, an already attached face spends nothing, a stick adds none), 64 wire states accepted, a dirt control still drops one item, bundled cable: relay channel 3 lights its lamp, channel 5 dark, a vanilla lamp beside the cable dead, source and middle-cable removal dark, stone relay dark, 64 cable states and 16 relay states accepted, bitwise NOT inverts cable channel 1 (source on dark, source removed 30 and lit), a diode in the same wiring passes it, a vanilla lamp on the plate's output face is dead, bitwise AND/OR/XOR/XNOR per-channel truth tables with channel 5 isolation, stone bitwise counterfactual dark, 144 bitwise states accepted and input_b rejected, wire posts: a spool links two posts 10 apart, the near post stores 14 and the far post 13 with its lamp lit, an unlinked control stays dark, cutting the link darkens the far post, the source removal drains both, the empty plate carries the link but emits nothing, the relay plate reads and emits on its sides, 96 post states accepted, the post/spool items and tab resolve, coloured cable: a red line lights its lamp with the plain wire decay, a blue line beside it stays dark, blue with its own source lights its own lamp, a powered blue line does not feed an adjacent red line, cutting the blue line darkens only its far side, a removed source drains only its own dye, plate placement sets facing from the clicked face and rotation from the clicked quadrant (the same quadrant at a yaw 180 degrees away is identical), a wooden rod turns a plate through all four rotations and the west lamp follows, every carried post/spool recipe crafts in a real table (post, plate, relay plate and spool each reach the inventory exactly once, empty their grid and consume their red-alloy ingredient, while a dirt swap yields no result), and so does every carried cable recipe (each of the sixteen coloured cables yields eight from eight wires and one dye, the bundled cable three from three wires, the relay plate one from three bundled cables, an iron ingot and three quarter slabs, each consuming its key ingredient, while dirt swaps yield no result), and so do the thirteen gate plates, stone_plate and its slab round-trip (each matches, reaches the inventory with its declared count, empties its grid and consumes its key ingredient, while a gate dirt swap yields no result), and both stonecutting recipes cut at a real stonecutter (the offer listed, a wrong-output control showing another result, the selected stone_plate result asserted in slot 650 and taken with the input consumed), and a left click on a wire clears only the clicked subwire (the others stay) and drops one item in survival while a second click on the empty face changes nothing and a creative click drops none, with a coloured cable following the same rule, bundled cable post: a cable's channel 3 steps down to 28 in the post, the bundled spool links a second post at 27 and lights the channel-3 relay lamp while channel 5 stays dark, removing the source drains both posts, cutting the link darkens the far one, six bundled post states accepted, soldering table: the recipe list selects every carried recipe by its own button, the latch is taken with the quarter slab and three redstone consumed, an unpayable recipe shows nothing, the bundled cable post assembles from its ingredients, the hexidecrubrometer assembles from eight quarter slabs, nine redstone and four quartz, and a dirt inventory yields no result, hexidecrubrometer: 15 from a redstone block, drained to 0, 5 from an eleven-wire line (0 with the source removed), floor reads down, ceiling reads up, wall placement faces the player, 192 states accepted)"

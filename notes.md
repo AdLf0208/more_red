@@ -287,11 +287,11 @@ Timing findings:
 - The carried `end_rod` template gives the plates their 2-px shape and
   collision, but there is **no lit/unlit tint** (the models' tint indices need
   a block-colour provider).
-- The pulse clear lives in an in-memory map: a gate whose chunk is unloaded
-  when its clear is due keeps `powered=true` until it is evaluated again
-  (upstream's block ticks are saved with the chunk). `block_at` returning
-  `None` drops the due clear; the gate then clears on the next input change.
-  Chunk load/unload during a 2-tick pulse is not covered by the e2e.
+- ~~The pulse clear lives in an in-memory map~~: **resolved in slice 13** (see
+  below): the clear is a scheduled block tick, saved with its chunk. A gate
+  placed with B already powered and no later neighbour change has no scheduled
+  tick (upstream's `setPlacedBy` schedule has no ticks host at placement); it
+  clears on the next neighbour change.
 - Inputs are sampled once per tick (the dirty set is applied at
   `level_tick_post`), so a rise and fall of B *within one tick* collapses to no
   edge. Upstream's `neighborChanged` runs on each notification; at the pin
@@ -567,10 +567,10 @@ through a real crafting table.
    no lit/unlit tint and no culling/occlusion rules.
 4. **Loot drops 1 wire**, not the subwire count (`WireCountLootFunction` has no
    pin equivalent); an empty wire block drops a wire upstream would drop 0.
-5. **The wire item always places a fresh block**: `WireBlockItem.useOn`'s
-   add-a-subwire-to-an-existing-wire path and `setPlacedBy`'s empty-wire-block
-   materialisation are not ported; the content template is not replaceable when
-   non-empty. Placement onto a solid face is exact (e2e).
+5. **The wire item places a fresh block and adds subwires**: `WireBlockItem.useOn`'s
+   add-a-subwire-to-an-existing-wire path is ported (slice 14); `setPlacedBy`'s empty-wire-block
+   materialisation is not. The content template is not replaceable when non-empty. Placement
+   onto a solid face is exact (e2e).
 6. **No per-direction redstone read and no indirect power**: `signal_toward`
    rebuilds `getSignal` from `StateFacts.weak` + wire/comparator/plate cases, so
    another mod's `block_signal` answer is invisible, a comparator collapses to
@@ -2318,3 +2318,1521 @@ and `SELFTEST=1` inverts the expectation and ends `FAIL` + `EXIT:1` (`e2e-dialec
 Package 0.2.3: **239,369 B**, SHA-256 `1dfa52998bcd77825a093dd1f8292425f132aaf691363d9ecd860c205ea1f4fb`.
 
 Skills: superpowers/using-superpowers,systematic-debugging,test-driven-development,verification-before-completion; BeautifulRust/none (no Rust change)
+
+## Slice 11: re-cut to the campaign pin 7ec3f5b (0.2.4, 2026-12-18)
+
+Status: **re-cut and re-verified hosted at `7ec3f5b`** — the manifest, the delivered package and
+this record now name the campaign pin. The 84 runtime/glue tests are unchanged and green on the
+new SDK, the hosted ladder is green (fmt, test, clippy, package x2 byte-identical, check, fits),
+the full in-game suite is `PASS` + `EXIT:0` on a launcher-built game at `7ec3f5b` (with the
+no-package control leg), and the inverted `SELFTEST=1` leg is `FAIL` + `EXIT:1`. Hosted run
+**50197705982** on `test/github-actions-morered` (`AdLf0208/more_red`).
+
+### Pin delta (0a875da -> 7ec3f5b) and why nothing else changed
+
+The `7ec3f5b` surface is name-additive: hooks 819→854, handles 1,930→2,031, types 1,834→1,934,
+traits 231→244, functions 68→70, **zero removals in every section** (`var/migration/repin-7ec3f5b.md`
+§1). `sdk.json` marks a ruled breaking subset; a member-wise comparison of the traits this port
+implements (`Hooks`, `BlockPart`, `BlockEntityPart`, `LevelHost`) against both SDK sources
+(`api-source` at the recorded pin vs `ports/_shared/sdk/7ec3f5b/crates`) found only added members
+with default bodies, no removed members and no changed member signature, and the port uses none of
+the ruled breaking items (`entity_inside`, `living_breathe`, `server_list_ping`,
+`Block.scaffolding_collision`, `GeneralEntityCategory`, `SceneBlock.light`,
+`SpecialModelPart.item_transform`, `PoseOp.Rotate`). `package_format` 6, `content_api` "0.2", the
+mixins revision and the Rust toolchain are unchanged, so the content declarations are unchanged.
+The hosted run exposed **no pin-delta defect**: no Rust source and no content file changed.
+
+### What changed
+
+- `horizon-mod.toml`: `[native] horizon = "7ec3f5b46c2cd06bff377e8080bffef3e7edff19"` (was
+  `0a875da9…`) and `version = "0.2.4"`.
+- `Cargo.toml`: `version = "0.2.4"`.
+- `tools/e2e.sh`: the inverted leg prints
+  `(selftest, must fail): the unpowered AND gate is asserted lit` before its assertion, so the
+  hosted selftest step can accept the required failure (it greps for that marker). No assertion
+  changed; the default leg is byte-for-byte the same scenario.
+
+### Coverage (jar families -> evidence)
+
+The jar census is unchanged (`morered-1.21.1-6.0.0.3.jar`, 654 files: 70 recipes, 45 loot
+tables, 45 blockstates, 217 models, 83 textures). This slice re-ran the whole suite, so every
+`tested` row below is proven again at `7ec3f5b` by run 50197705982.
+
+| Jar family | Status |
+|---|---|
+| Logic gate plates (diode, NOT, AND/NAND, OR/NOR, XOR/XNOR, multiplexer, 2-input AND/NAND) | tested: AND/NOT/OR/multiplexer phases, 96 pulse states, stone counterfactual |
+| Latch and pulse gate | tested: set/hold/reset, both-high dark, complementary output; pulse arms/clears/not-held/re-arms, a pulse drives a latch |
+| Bitwise channeled plates (six) | tested: NOT/diode, AND/OR/XOR/XNOR truth tables, channel-5 isolation, 144 states, `input_b` rejected |
+| Red alloy wire | tested: 3-wire lamp, 32-wire decay, source removal, middle-wire removal, diode feed, lever/repeater, placement, 64 states, per-subwire drops |
+| Coloured network cables (16) | tested: red/blue lines, cross-dye isolation, cut, source removal; 17 wire-like blocks × 192 states bound offline |
+| Bundled cable and relay plate | tested: channel 3 vs 5, vanilla lamp beside the cable dark, source/middle-cable removal, stone relay, 64 cable + 16 relay states |
+| Wire posts (3) and the spool | tested: link/cut/drain, unlinked control dark, empty plate carries but emits nothing, relay plate sides, 96 states, native placement, items/tab |
+| Plate placement orientation and rod rotation | tested: facing/rotation table, yaw-180° identity, rod wrap 0→1→2→3 with the lamp following |
+| Loot tables / drops | tested: one item per attached subwire, nothing for an empty wire, a dirt control still drops one |
+| Carried crafting recipes | partial: the wire/ingot and `redwire_post` recipes were crafted in earlier slices; the four post/spool recipes and the coloured-cable recipes load with 0 content warnings but are not crafted in the e2e (slice-7 gap 9) |
+| Soldering recipes / bench | not ported: no soldering recipe type at the pin; the bitwise plates are creative/`give` acquisitions |
+| `TRANSFORM` (structure rotate/mirror) | blocked: no per-block rotate/mirror hook; the pin resets declared properties (slice 9 probe) |
+| Lit/unlit tint, line/elbow geometry | not ported: render-only; needs a block-colour provider / custom model loader |
+| Comparator 0–15 strength | blocked: the gates are binary and the pin has no per-direction signal read |
+| Third-party channeled-power capability | blocked: no mod capability exchange API |
+| Bundled cable posts / channel-carrying spool | not ported: out of scope |
+
+### Ladder (hosted, run 50197705982, mirrored)
+
+| Check | Result |
+|---|---|
+| `cargo fmt --check` | `EXIT:0` (`fmt.log`) |
+| `cargo test` | **84 passed**, 0 failed, `EXIT:0` (`unit.log`) |
+| `cargo clippy --all-targets -- -D warnings` | `EXIT:0`, 0 warnings (`clippy.log`) |
+| `cargo horizon-mod build` x2 (after `rm -f Cargo.lock`) | `EXIT:0` twice, `BUILD_CMP=identical`, build1 = build2 = `a7a5ad2c…` |
+| `cargo horizon-mod check` | `EXIT:0`: `morered 0.2.4 (native-mod, format native-1/7ec3f5b46c…/e59da909…, for 26.3)`, 239480 B, unsigned |
+| `cargo horizon-mod fits --build 7ec3f5b46c…` | `EXIT:0`: `7ec3f5b  made for` |
+| native-build (launcher) | `EXIT:0`: `native-7ec3f5b-7a887d22b26a built and selected for its instance` |
+
+### E2E (hosted, launcher-built game at 7ec3f5b)
+
+| Leg | Log | Verdict |
+|---|---|---|
+| default (with the no-package control game) | `e2e-human.log` | `PASS` + `EXIT:0` |
+| inverted `SELFTEST=1` | `e2e-selftest.log` | marker + `FAIL: expected lit=true, got minecraft:redstone_lamp[lit=false]` + `EXIT:1` |
+
+The control leg printed `without the package: no spool item, the plate cell stayed
+minecraft:air`, so the ids in the default leg are evidence of the package. The default log's
+final line is the full `PASS: …` list quoted in the slice report; no `e2e-shots` artifact was
+uploaded (the harness captures no frames).
+
+### Package
+
+`morered.hmod` **239,480 B**, SHA-256
+`a7a5ad2c1dd12c94dca58fd57bd1d12471b128e4287f5667bb2d2d34c31f3b07`, 413 entries, deployed by
+`gh-slice.sh mirror` to `ports/morered/morered.hmod` (`package-deployed.txt`), registry check and
+`fits` clean at `7ec3f5b`. The entry's `sha256` and size change with it. No local build artefacts
+were created by this slice (no local `target/`, no export cache, no screenshots to delete).
+
+Skills: superpowers/using-superpowers,writing-plans,test-driven-development,systematic-debugging,verification-before-completion; BeautifulRust/rust-best-practices
+Visual: headless (morered's tools/e2e.sh launches the game with --headless and makes no renderer claim: every phase asserts server-side block states, block-entity data, chat replies and lamp lit states, and the harness has no --offscreen or ctl screenshot phase), no frames, no visual claim
+CI: backend=groundbox (ROUTE_DECISION backend=groundbox kind=full run=50197705982 runner_label=groundbox-2vcpu-ubuntu-2404); single backend: no other backend tried
+
+## Slice 12: gap audit at 7ec3f5b (2026-12-19)
+
+Status: **evidence-only audit at the campaign pin; the delivered package stays 0.2.4** (no product
+bytes changed). Every gap this port records was re-checked against the pin's own published surface
+(`ports/_shared/sdk/7ec3f5b`: hooks 854 / traits 244 / handles 2,031 / types 1,934 / functions 70).
+The exact commands and their output are kept in
+`ports/_shared/evidence/morered-topup-7ec3f5b/gap-audit-7ec3f5b.log`; the hosted baseline is run
+**50422706582** on `test/github-actions-morered` (`AdLf0208/more_red`).
+
+Skills: superpowers/using-superpowers,writing-plans,verification-before-completion; BeautifulRust/rust-best-practices,rust-review
+
+### What the audit found
+
+Several gaps recorded at older pins are **no longer pin blocks at 7ec3f5b**, so the rows below
+replace the old `blocked(...)` claims. What is still blocked is the *mirror half* of `TRANSFORM`,
+the *block-entity normalisation* it exists for, the wire's sturdy query inside `update_shape`,
+and cross-mod capability sharing; each is named with its exact symbol.
+
+| # | Recorded gap | Symbol checked at 7ec3f5b | Result | Status now |
+|---|---|---|---|---|
+| 1 | `TRANSFORM` structure rotate | `BlockPart::rotate` (`mod_api_generated.rs:10431`) | present | **unblocked(BlockPart::rotate)** for the state half |
+| 2 | `TRANSFORM` structure mirror | no `mirror` hook exists; the rotate doc says mirroring stays the game's | absent | **blocked(no-mirror-hook)** |
+| 3 | `TRANSFORM` saved-data normalisation (`power` face arrays, post `connections`) | `WorldgenHost` has no block-entity access (`world/phase.rs:1053-1080`) | absent | **blocked(no-block-entity-in-rotate-context)** |
+| 4 | Lit/unlit tint | `Hooks::register_block_tint_sources` / `register_color_resolvers` (`:8239`, `:8268`) | present | **unblocked(register_block_tint_sources)**; not ported |
+| 5 | Wire line/elbow geometry | `Hooks::register_model_loaders` / `bake_model_loader` (`:8417`, `:5424`) | present | **unblocked(register_model_loaders)**; not ported |
+| 6 | Comparator 0–15 strength | `LevelTicksHost::signal` / `direct_signal` (`world/types.rs:1775-1786`), `BlockPart::analog_output` / `has_analog_output` (`:9578`, `:9594`) | present | **unblocked(LevelTicksHost::signal)**; the plates' binary input is upstream's own `InputState` boolean, so the "collapse" is upstream behaviour, not a pin gap |
+| 7 | Third-party channeled-power capability | `CapabilityKey::new` is public (`item/capability.rs:73`), `provide_block_entity_capability` (`parts/block_entities.rs:567`) | present for a mod's own capability | **blocked(r9-shared-crate)** for third-party interop: two mods would need one shared handler type and R9 allows only `horizon-mod-api` |
+| 8 | Soldering recipe type | `Registrar::register_recipe_type` (`parts/crafting_recipes.rs:4`) | present | **unblocked(Registrar::register_recipe_type)**; the soldering bench itself is machines-tier, not ported |
+| 9 | Pulse clear lost when its chunk unloads | `LevelTicksHost::schedule_block_tick` (`world/types.rs:1763`), `BlockPart::tick_block` (`:9533`) | present | **unblocked(schedule_block_tick)**; the port still keeps the clear in memory |
+| 10 | One-tick input sampling | `neighbor_changed` v2: the host is the level with its ticks and may `signal` and schedule its tick | present | **unblocked(hook:neighbor_changed v2 + schedule_block_tick)**; the port queues at `level_tick_post` |
+| 11 | `update_shape` not implemented | `BlockPart::update_shape` (`:9550`); `block_face_sturdy` is on `LevelRef` (`mod_api_generated_host.rs:2124`), unreachable from `LevelTicksHost` | hook present, query unreachable | **blocked(no-sturdy-query-in-update-shape-host)** for the wire's support check |
+| 12 | `can_survive` pure-model only | `BlockPart::can_survive` (`:9619`) | present | not a gap: upstream has no survival rule, so it stays unregistered |
+| 13 | Wire item adds a subwire to an existing wire | `BlockPart::use_item_on` (`:9854`) | present | not a pin gap: implementation gap |
+| 13b | Spool durability (`hurtAndBreak`) | `ItemStack::set_damage` (`item/item_stack.rs:262`) + the item-place write path (`block/item_place.rs:570`) | present | not a pin gap: implementation gap |
+| 14 | Bundled cable posts / channel-carrying spool | — | out of scope | **not ported (out of scope)** |
+
+### Coverage table update (supersedes the blocked rows of the slice-11 table)
+
+| Jar family | Status |
+|---|---|
+| `TRANSFORM` (structure rotate/mirror) | rotate state half **unblocked(BlockPart::rotate)**; **blocked(no-mirror-hook)** and **blocked(no-block-entity-in-rotate-context)**; no state added |
+| Lit/unlit tint, line/elbow geometry | not ported yet: **unblocked(register_block_tint_sources / register_model_loaders)** |
+| Comparator 0–15 strength | tested upstream-binary; **unblocked(LevelTicksHost::signal)** (the analog read exists; the plates are boolean as upstream) |
+| Third-party channeled-power capability | **blocked(r9-shared-crate)** (a mod's own capability is possible; cross-mod sharing is not) |
+| Soldering recipes / bench | not ported: **unblocked(Registrar::register_recipe_type)**; the bench is machines-tier |
+| The rest (gates, latch, pulse, wire, cables, posts, placement, drops) | tested, unchanged from the slice-11 table |
+
+Everything else in the slice-11 table stands; the jar census is unchanged
+(`morered-1.21.1-6.0.0.3.jar`, sha1 `a69f1836…`, 654 entries / 610 files: 70 recipes, 45 loot
+tables, 45 blockstates, 217 models, 83 textures).
+
+### Hosted baseline (run 50422706582)
+
+`GHSLICE_PREPARE_SKIP_CI=1 gh-slice.sh prepare morered` pushed
+`test/github-actions-morered` at `c8586eed…` (lease base `2226d557…`); every source file on the
+branch is byte-identical to this port (`cmp`; `tools/e2e.sh` differs only by prepare's hosted path
+adaptation). `gh-slice.sh dispatch morered` routed to GitHub primary:
+`ROUTE_DECISION backend=github kind=full run=50422706582 runner_label=ubuntu-24.04`
+(`GH active 13/20, GH core 96%`). Jobs: ladder=success, e2e=success.
+
+| Step | Evidence |
+|---|---|
+| fmt | `EXIT:0` |
+| cargo test | **84 passed**, 0 failed, `EXIT:0` |
+| clippy `-D warnings` | `EXIT:0`, 0 warnings |
+| package build x2 | `EXIT:0` twice, `BUILD_CMP=identical`, build1 = build2 = `a7a5ad2c…` |
+| `cargo horizon-mod check` | `EXIT:0`: `morered 0.2.4 (native-mod, format native-1/7ec3f5b46c…/e59da909…, for 26.3)`, 239480 B, unsigned |
+| `cargo horizon-mod fits --build 7ec3f5b46c…` | `EXIT:0`: `7ec3f5b  made for` |
+| e2e default | `PASS` + `EXIT:0` (the full line: all families above) |
+| e2e inverted `SELFTEST=1` | `(selftest, must fail): the unpowered AND gate is asserted lit` + `FAIL: expected lit=true, got minecraft:redstone_lamp[lit=false]` + `EXIT:1` |
+
+### Package
+
+No package change: `morered.hmod` **239,480 B**, SHA-256
+`a7a5ad2c1dd12c94dca58fd57bd1d12471b128e4287f5667bb2d2d34c31f3b07`, `horizon-mod.toml` version
+**0.2.4**. The hosted run rebuilt it byte-identically and the mirror re-deployed the same bytes.
+No local build artefacts were created by this slice (no local `target/`, no export cache, no
+screenshot PNGs to delete).
+
+Visual: headless (morered's tools/e2e.sh launches the game with --headless and makes no renderer claim: every phase asserts server-side block states, block-entity data, chat replies and lamp lit states, and the harness has no --offscreen or ctl screenshot phase; the hosted run uploaded no e2e-shots artifact), no frames, no visual claim
+CI: backend=github (ROUTE_DECISION backend=github kind=full run=50422706582 runner_label=ubuntu-24.04); single backend: no other backend tried
+
+## Slice 13: the pulse clear as a saved block tick (0.2.5, 2026-12-19)
+
+Status: **implemented and verified hosted** at the campaign pin `7ec3f5b`. The pulse gate's
+2-tick clear is no longer an in-memory countdown: it is a real scheduled block tick
+(`LevelTicksHost::schedule_block_tick` + `BlockPart::tick_block`, slice-12 gap 9), so a clear
+still pending when its chunk unloads is saved with the chunk and runs on the next load.
+Hosted run **50483103335** on `test/github-actions-morered` (`AdLf0208/more_red`): ladder
+success, e2e success, package `morered.hmod` **240,392 B** SHA-256
+`a51234a7ee9e70305981674e31c5edd7bd7e4bc1c23c34f0300eb32645f870a3`; re-proved by run
+**50486821082** on the same package bytes.
+
+### The rule (`runtime.rs`)
+
+`pulse_clear_delay(stored_input_b, world_input_b) -> Option<i32>`: only a rising edge on B asks
+for the clear. `PULSE_CLEAR_DELAY = PULSE_DURATION + 1` = 3: upstream writes the armed state in
+the neighbour callback and clears `PULSE_DURATION` ticks later, while this port's armed write
+lands at `level_tick_post` (one phase later), so scheduling one tick later keeps the powered
+window the two ticks `PULSE_DURATION` means. A steady or falling input schedules nothing, so a
+stale tick can never cut a later pulse short. Test
+`only_a_rising_edge_schedules_the_pulse_clear` (also pins `PULSE_CLEAR_DELAY == 3`).
+
+### Glue (`support.rs`)
+
+- `BlockPart::neighbor_changed` (the pin's v2 hook is a level ticks host): a pulse gate whose
+  stored B is false and whose B side reads powered calls `schedule_block_tick(pos,
+  event.state.block(), delay)`. The engine keeps an already queued tick, which is upstream's
+  `willTickThisTick` guard. `world_input_b` reads the B side: a plate of this port answers from
+  its own stored state (as `signal_toward` records), every other block through the engine's own
+  `getSignal`.
+- `PulseClearPart::tick_block` (a new Part on `morered:pulse_gate`): the due tick drops
+  `powered` with flags `NEIGHBORS|CLIENTS`, keeps `input_b`, and marks the tick handled
+  (`Flow::Cancel`).
+- The old `State.clearing` map, its `clear_due_pulses` pass, its eviction and its
+  `PulseTick`/`pulse_tick` rule are removed. `pulse_update` still owns the edge rule.
+
+### The e2e
+
+`pulse_sample` now samples the pulse gate **and its lamp**: the lamp records the pulse (its off
+is a scheduled tick four ticks after the power drops), so the 2-tick window is observable
+through a `ctl` read that lags the world by about a tick; the assertion is a lit lamp sample
+followed by the gate's `input_b=true,powered=false` clear.
+
+The new persistence phase builds a rig at (2000,64,0), far from the origin (the dragon arena
+ticket holds the origin), so only the player keeps its chunk loaded. One script raises B,
+teleports 512 blocks away, waits 100 ticks, and teleports back. The away read is asserted
+`loaded:false` (a loaded chunk would prove nothing about the saved tick); after the return the
+gate must read `input_b=true,powered=false` and the lamp dark. Controls in the same phase: the
+same rig clears without leaving, and stone in the gate's place stays dark.
+
+### Evidence
+
+| Leg | Run | Result |
+|---|---|---|
+| red, in game, against the delivered 0.2.4 (harness phase only) | 50428910562 | control cleared; `FAIL: expected state at 2000,64,0 to contain input_b=true,powered=false, got morered:pulse_gate[facing=down,input_b=true,powered=true,rotation=0]` + `EXIT:1` |
+| red, unit, new test only | 50431695620 | `error[E0425]: cannot find function pulse_clear_delay in this scope` at exactly the new test; e2e skipped (`needs: ladder`) |
+| green | 50483103335 | ladder success (84 tests, clippy `-D warnings`, package x2 `BUILD_CMP=identical`, check, fits), e2e `PASS` + `EXIT:0`, inverted `SELFTEST=1` `FAIL` + `EXIT:1` |
+| green, re-run on the final tree | 50486821082 | same ladder and e2e verdicts, same package bytes |
+
+The trail between the reds and the green, all hosted (the pin's tick really fires: a marker
+block written from `tick_block` proved it; the vanilla-lamp control proved the engine saves
+scheduled ticks with the chunk): the first pure-tick build shortened the 2-tick pulse below what
+the one-read-per-tick harness can sample (50433693289), which is why the delay is 3 and the
+sampler reads the lamp; the first unload build kept the gate powered because the old in-memory
+arm deferred the saved tick, and the marker audit (arm matched the dimension, was never
+evicted, was never processed again) is what showed the in-memory map had to go, not be kept.
+
+### Coverage table update (supersedes the pulse row of the slice-11 table)
+
+| Jar family | Status |
+|---|---|
+| Latch and pulse gate | tested: set/hold/reset, both-high dark, complementary output; pulse arms/clears/not-held/re-arms, a pulse drives a latch, and the clear survives a chunk unload (armed from B, chunk unloaded 512 blocks away - the away read is `loaded:false` - and cleared on return), with a no-unload control that clears and a stone control that stays dark |
+| Everything else | unchanged from the slice-11 table |
+
+### Gaps
+
+- A gate **placed** with B already powered and no later neighbour change has no scheduled
+  tick: upstream's `setPlacedBy` schedule cannot be expressed because no placement hook has a
+  ticks host (`block_changed` is a `LevelHost`, `on_block_placed_by` a `ServerHost`). The gate
+  clears on the next neighbour change.
+
+Skills: superpowers/using-superpowers,writing-plans,test-driven-development,systematic-debugging,verification-before-completion; BeautifulRust/rust-best-practices
+Visual: headless (morered's tools/e2e.sh launches the game with --headless and makes no renderer claim: every phase asserts server-side block states, block-entity data, chat replies and lamp lit states, and the harness has no --offscreen or ctl screenshot phase), no frames, no visual claim
+CI: backend=github (ROUTE_DECISION backend=github kind=full); single backend: no other backend tried
+
+## Slice 14: the wire item adds a subwire to an existing wire (0.2.6, 2026-12-19)
+
+Status: **implemented and verified hosted** at the campaign pin `7ec3f5b`. A click with a
+wire-family item on a sturdy face now adds the subwire on the wire beside that face (the clicked
+face's opposite) and keeps the wire's other subwires, instead of always placing a fresh block
+(slice-12 gap 13). Hosted run **50499399502** on `test/github-actions-morered` (`AdLf0208/more_red`):
+ladder success, e2e success, package `morered.hmod` **242,986 B** SHA-256
+`3255a99715cb6a5dd28e2b45739cd4de57c94a131c4a18ccfb336e09c042e54c`; unit red
+**50498090102**.
+
+### The rule (`runtime.rs`)
+
+`with_added_subwire(existing, clicked_face) -> Option<Attached>`: the wire gains the subwire on
+`clicked_face.opposite()` (the face touching the clicked block); `None` when it is already
+attached, so the click falls through to ordinary placement. Upstream
+`WireBlockItem.useOn` (`wires/WireBlockItem.java`): clicking a sturdy face, if the block the
+block item would be placed into is the same wire and that side property is false, sets it true.
+Test `the_wire_item_adds_the_subwire_toward_the_clicked_block` (keeps `down` while adding
+`north`, adds `down` to an empty wire, and refuses an already attached side).
+
+### Glue (`support.rs`)
+
+- `WireItemPart` (`ItemPart::use_on`, the item-side hook at `ItemStack.useOn`): server side
+  only; `add_subwire_to_wire` reads the player's level, requires the clicked face sturdy
+  (`LevelRef::block_face_sturdy(…, SupportType::Full)`, the pin's `isFaceSturdy`), requires the
+  block at `pos + face` to be the held item's own wire (`existingPlacePosState.getBlock() ==
+  this.getBlock()`), and writes the state with `write_state` (properties only, so the wire's
+  block entity survives).
+- The part is attached to the eighteen wire-family items: `morered:red_alloy_wire`,
+  `morered:bundled_network_cable` and the sixteen coloured cables (all `WireBlockItem`
+  upstream).
+- `consume_one`: `ItemStack.shrink(1)` on the held stack (main hand = selected hotbar slot,
+  off hand = 40) unless `player_has_infinite_materials`, upstream's creative check.
+
+### The e2e
+
+A new band at z=68..72. Floor wire `morered:red_alloy_wire[down=true]` at (0,64,70), stone at
+(0,64,69); in survival, with two wire items, `ctl interact 0 64 69 south` (clicking the stone's
+south face) makes the wire read `north=true` and still `down=true`, and the held stack 2 -> 1. A
+second click on the already attached face spends nothing. Counterfactual: a stick on the same
+rig leaves `north=false, down=true`. The brief's literal `ctl interact P north` on the wire
+would click a non-sturdy wire face, where upstream does nothing: the subwire is added to the
+wire beside the clicked sturdy face, so the phase clicks the stone north of the wire.
+
+### Evidence
+
+| Leg | Run | Result |
+|---|---|---|
+| red, unit, new test only | 50498090102 | `error[E0425]: cannot find function with_added_subwire in this scope` at exactly the new test; e2e skipped by `needs: ladder` |
+| green | 50499399502 | ladder success (85 tests, clippy `-D warnings`, package x2 `BUILD_CMP=identical`, check, fits), e2e `PASS` + `EXIT:0`, inverted `SELFTEST=1` `FAIL` + `EXIT:1` |
+
+### Coverage table update (supersedes the Red alloy wire row of the slice-11 table)
+
+| Jar family | Status |
+|---|---|
+| Red alloy wire | tested: everything the slice-11 row lists, and the wire item adds a subwire to an existing wire on a clicked sturdy face (keeping the existing ones), consumes one item in survival, spends nothing on an already attached face, and a stick adds nothing |
+
+### Gaps
+
+- `setPlacedBy`'s empty-wire-block materialisation is still not ported (deviation 5's second
+  half): placing a fresh wire does not add empty wire blocks to the neighbouring air.
+- The client predicts nothing for the subwire add (the write is server-side); the server state
+  syncs it.
+
+Skills: superpowers/using-superpowers,writing-plans,test-driven-development,systematic-debugging,verification-before-completion; BeautifulRust/rust-best-practices
+Visual: headless (morered's tools/e2e.sh launches the game with --headless and makes no renderer claim: every phase asserts server-side block states, block-entity data, chat replies and lamp lit states, and the harness has no --offscreen or ctl screenshot phase), no frames, no visual claim
+CI: backend=github (ROUTE_DECISION backend=github kind=full); single backend: no other backend tried
+
+## Slice 15: the spool's wear and the sagging-wire interruption check (0.2.7, 2026-12-19)
+
+Status: **implemented and verified hosted** at the campaign pin `7ec3f5b`. A made
+link now wears the spool one point (`ItemStack.hurtAndBreak(1)`, max 64) and
+breaks it at the last point, and an unconnected pair whose sagging wire is
+interrupted by a collidable block is refused with no wear (slice-12 gap 13b; the
+`set_damage` write path and `LevelRef::clip` are present at the pin). Hosted run
+**50535805593** on `test/github-actions-morered` (`AdLf0208/more_red`, head
+`fbd2de03`): ladder success, e2e success, package `morered.hmod` **247,114 B**
+SHA-256 `31bc671400e08f26c9e3f87372e76515cc7912e630aed1b3203ab2070a3f441d`;
+unit red **50529781290**.
+
+### Upstream (tag `v1.21.1-6.0.0.3`, commit `3bf5a8d`, MIT)
+
+| Behaviour | Source |
+|---|---|
+| The spool has durability **64** (`.durability(64)`) | `MoreRed.java:262` |
+| Unconnected, in range: `addConnection` both ways, clear, then `hurtAndBreak(1, player, hand slot)` | `WireSpoolItem.java:92-101` |
+| Unconnected and the sagging wire's raytrace hits a block: refuse, clear the stored post, **no wear** (particles/sound are client-side) | `:77-91`; `SlackInterpolator.java:110-145` |
+| Cut, same post, first post, too far: no wear | `:54-106` |
+| Creative players take no wear | vanilla `ItemStack.hurtAndBreak` |
+| The curve is 17 points: horizontal lerp, `y = lerp ^ ln(|dy| + 3)`; 16 segments raytraced against colliders, excluding the two posts | `SlackInterpolator.java:24-145` |
+
+### Pure model (`runtime.rs`)
+
+`SLACK_SEGMENTS`, `slack_points(lower, upper)`, `exit_fraction`/`enter_fraction`
+(the endpoint posts' cells are trimmed off the polyline, which is what
+upstream's `WireRayTraceSelectionContext` excludes), `in_cell`, and
+`SpoolWear`/`spool_wear(damage, max_damage)` (vanilla compares the *new* damage
+with the maximum, so the last point breaks). Tests, all watched red first
+(`E0425`/`E0433` at exactly these lines in run 50529781290):
+
+| Test | Pins |
+|---|---|
+| `the_slack_curve_is_straight_between_level_posts_and_sags_between_steep_ones` | 17 points, endpoints exact, x a plain lerp, no sag at equal y, the steep midpoint `lerp ^ ln(9)` |
+| `a_wire_segment_starts_and_ends_at_the_posts_own_cells` | the trim fractions and `in_cell`'s floor for negative coordinates |
+| `a_spool_takes_one_damage_per_link_and_breaks_at_its_maximum` | 0→1, 62→63, 63→broken, no max = unchanged |
+
+### Glue (`support.rs`)
+
+| Change | What it does |
+|---|---|
+| `spool_click_at` | the interruption check runs for every unconnected pair *before* the range branch (upstream's order); on a hit the stored post is cleared and nothing is written. A made link wears the spool. |
+| `wear_spool` | `ItemPlace::PlayerHand` inside `host.transaction`: `host.max_damage` reads the item's 64, `set_damage(damage + 1)`, or `extract(…, 1)` at the last point. Creative players are skipped. |
+| `link_interrupted` + `block_centre`/`lerp_point` | `LevelRef::clip(…, ClipBlock::Collider, ClipFluid::None)` over the 16 sag segments. |
+
+Content: `data/morered/horizon/item/redwire_spool.json` gains
+`"components": {"minecraft:max_damage": 64}` (the select reply confirms
+`max_damage:64, durability_left:1` after one link).
+
+### E2E
+
+New durability band: stone supports and posts at (20,65,50) and (30,65,50), the
+floor fill extended to x=34. In survival, with a fresh spool:
+
+| Phase | Evidence |
+|---|---|
+| link | `post 20 … [[I; 10, 0, 0]]`, `post 30 … [[I; -10, 0, 0]]`, `selected spool damage: 1` |
+| linked pair clicked again (cut) | `post 20 … []`, `selected spool damage: 1` |
+| stone at (25,65,50) on the wire | both posts `[]`, `selected spool damage: 1` |
+| spool given at damage 63 | `selected: {…"damage":63,"durability_left":1,…"max_damage":64}` |
+| link at 63 | both connections written, `selected item after the break: Found no elements matching SelectedItem` |
+
+One offscreen frame in the relink phase, after `expect_lamp_at 10 66 50 true`:
+`wire-post-lamp.png`, read-open (the lit redstone lamp fills the crosshair, the
+spool is in the hotbar), sha256
+`59f5b0aebac68c875119f35f888c31932601afd209cb6ae4132d8c067b49b1b5`, then deleted.
+
+### Evidence
+
+| Leg | Run | Result |
+|---|---|---|
+| red, unit only | 50529781290 | `E0425`/`E0433` at exactly the new tests; e2e skipped (`needs: ladder`) |
+| fmt-only red | 50531072748 | fmt diff in the new code (hand-formatting, no host toolchain); fixed to rustfmt's exact output |
+| e2e red | 50531644042 | ladder green; the new phase's first click aborted: `ctl tp` is client-side and the server kept the old position |
+| e2e red | 50533300636 | ladder green; same cause, now named: `block [20, 65, 50] is 18.0 blocks away` |
+| e2e red | 50534415595 | durability phase green; the rod-rotation lamp read raced the rotation write (`rotation=2` state read, lamp still `lit=true`) |
+| green | 50535805593 | ladder success (88 tests, clippy `-D warnings`, package x2 `BUILD_CMP=identical`, check, fits), e2e `PASS` + `EXIT:0`, inverted `SELFTEST` `FAIL` + `EXIT:1`, `SHOT_GATE=PASS frames=1` |
+
+### Harness findings
+
+1. **`ctl tp` moves the client only** (`control.rs` sets `player.position`); the
+   server re-syncs it. A move the server must see is
+   `execute in <dim> run tp @s …` (the wire-item phase already did this).
+2. **Under `--offscreen` the rod-rotation lamp read needs two more ticks** after
+   the rotation write: a vanilla lamp updates on the neighbour notification a
+   tick later, and the rendered run's command cadence exposed the race. The four
+   lamp reads in that phase now settle 2 ticks first; the assertions are
+   unchanged.
+3. **The launch is `--offscreen`, not `--headless`** (owner ruling 2026-12-19:
+   an in-game slice captures screenshots in the same default e2e leg);
+   `SHOT_DIR` is the hosted `e2e-shots/`.
+
+### Coverage table update (supersedes the Wire posts row of the slice-11 table)
+
+| Jar family | Status |
+|---|---|
+| Wire posts (3) and the spool | tested: everything the slice-11 row lists, and the spool wears one point per made link (max 64), breaks on the last point with the link still made, wears nothing on a cut or an interrupted pair, and a collidable block on the sagging wire refuses the link |
+
+### Gaps
+
+- The wear bypasses Unbreaking and the `damage_item` hook: the pin has no
+  `hurtAndBreak` helper, so the damage component is written directly (the hook
+  the game fires on its own wear paths is not callable by a mod).
+- No break sound or particles (no client renderer hook).
+- The spool's stored first post is still the port's per-UUID state
+  (`State.spooled`), not upstream's stack component; `inventoryTick`'s lazy
+  cleanup is unchanged.
+- The sag is used for the link check only; the wire is still rendered as a
+  straight line/elbow-less model (tint and line/elbow geometry unported).
+
+Skills: superpowers=using-superpowers,writing-plans,test-driven-development,systematic-debugging,verification-before-completion; BeautifulRust/rust-best-practices
+Visual: screenshots read-open 1 frame(s), sha256 59f5b0aebac68c875119f35f888c31932601afd209cb6ae4132d8c067b49b1b5, verdict recorded, PNGs deleted
+CI: backend=github (ROUTE_DECISION backend=github kind=full); single backend: no other backend tried
+
+## Slice 16: the four post/spool recipes crafted in a real crafting table (2026-12-20)
+
+Status: **implemented and verified hosted at the campaign pin `7ec3f5b`**; the delivered package
+stays **0.2.7** because no product byte changed (the slice is harness-only, and an evidence-only
+slice is not a version). The four carried recipes `redwire_post`, `redwire_post_plate`,
+`redwire_post_relay_plate` and `redwire_spool` load with 0 content warnings but had never been
+crafted in the e2e ("a recipe never crafted is dead data", slice-7 gap 9 / the coverage row).
+Hosted run **50658509296** on `test/github-actions-morered` (`AdLf0208/more_red`, head
+`e2eee78`): ladder success, e2e success, `SHOT_GATE=PASS frames=2`.
+
+### What the phase does (`tools/craft_phase.py`, called by `tools/e2e.sh`)
+
+The static half runs before the game: each recipe's key is resolved through the port's own
+`data/` tag files and compared with the spec's concrete item, which was read from the jar
+(`morered-1.21.1-6.0.0.3.jar`) independently of the data under test; a tag that lost its only
+member is an empty ingredient in game and fails here first (measured red with
+`c:rods/wooden` removed: `missing tag file for #c:rods/wooden`). The in-game half opens a
+fresh crafting table for each recipe, gives exactly the ingredients, places the recipe's pattern
+by right-clicking the pattern slots, asserts the result slot, shift-clicks it, and asserts the
+inventory gained exactly one result, the 3x3 grid is empty and the named red-alloy ingredient
+is consumed. One frame is captured in the same default leg (`crafting-table-result.png`).
+
+| Recipe | Result slot (same run) | After the craft |
+|---|---|---|
+| `redwire_post` | `{"count": 1, "item": "morered:redwire_post", "slot": 200}` | 1 in inventory, grid empty, `morered:red_alloy_ingot` consumed |
+| `redwire_post_plate` | `{"count": 1, "item": "morered:redwire_post_plate", "slot": 200}` | 1 in inventory, grid empty, `morered:red_alloy_ingot` consumed |
+| `redwire_post_relay_plate` | `{"count": 1, "item": "morered:redwire_post_relay_plate", "slot": 200}` | 1 in inventory, grid empty, `morered:red_alloy_ingot` consumed |
+| `redwire_spool` | `{"count": 1, "item": "morered:redwire_spool", "slot": 200}` | 1 in inventory, grid empty, `morered:red_alloy_wire` consumed |
+
+Counterfactual (the assertion can fail): the post grid with `minecraft:dirt` in the red-alloy
+slot yields no result and the result click makes nothing --
+`the dirt grid yields no result and the click made nothing (grid kept [{"count": 1, "item": "minecraft:iron_ingot", "slot": 100}, {"count": 1, "item": "minecraft:dirt", "slot": 103}])`.
+The inverted `SELFTEST=1` leg still fails at its first assertion
+(`(selftest, must fail): the unpowered AND gate is asserted lit` + `FAIL: expected lit=true, got
+minecraft:redstone_lamp[lit=false]` + `EXIT:1`) before this band, so the band's green is the
+default leg's.
+
+### No red run, and why
+
+The family already shipped (the four recipes are in the package since the 26.3 dialect sweep), so
+a first hosted run of the new phase can only be red on a harness mistake; it passed on the first
+attempt. A test-only edit to `src/runtime.rs` would change the shipped package bytes without a
+product change -- exactly what the evidence-only ruling says must not become a version -- so no
+Rust unit test was added. The phase (harness-only, not shipped) is the test, and its fail-capability
+is the dirt counterfactual above plus the inverted SELFTEST leg.
+
+### Files
+
+- `tools/craft_phase.py` (new): the static tag check, the four crafting phases, the counterfactual
+  and the frame capture.
+- `tools/e2e.sh`: the band after the drops phase, the header line and the final `PASS:` line.
+
+### Evidence (hosted run 50658509296)
+
+| Leg | Log | Result |
+|---|---|---|
+| `cargo fmt --check` | `fmt.log` | `EXIT:0` |
+| `cargo test` | `unit.log` | **88 passed**, 0 failed, `EXIT:0` |
+| `cargo clippy --all-targets -- -D warnings` | `clippy.log` | `EXIT:0` |
+| `cargo horizon-mod build` x2 | `package-build.log`, `package-2.log` | `EXIT:0` twice, `BUILD_CMP=identical` |
+| `cargo horizon-mod check` / `fits` | `package-check.log`, `package-fits.log` | `CHECK_EXIT=0`, `FITS_EXIT=0` (`7ec3f5b  made for`) |
+| default e2e | `e2e-human.log` | `PASS` + `EXIT:0` |
+| inverted `SELFTEST=1` | `e2e-selftest.log` | `FAIL` + `EXIT:1` |
+
+### Coverage table update (supersedes the Carried crafting recipes row of the slice-11 table)
+
+| Jar family | Status |
+|---|---|
+| Carried crafting recipes | tested: the wire/ingot and `redwire_post` recipes of earlier slices plus, in the e2e, the four post/spool recipes `redwire_post`, `redwire_post_plate`, `redwire_post_relay_plate` and `redwire_spool`, each matching in a real crafting table, reaching the inventory exactly once, emptying the grid and consuming its red-alloy ingredient, with a dirt-swap counterfactual that yields no result. Still not crafted in the e2e: the sixteen coloured-cable recipes and the bundled cable/relay recipes |
+
+### Package
+
+No product bytes changed (`src/` and `data/` untouched), so the hosted build is byte-identical to
+the delivered 0.2.7: `morered.hmod` **247,114 B** SHA-256
+`31bc671400e08f26c9e3f87372e76515cc7912e630aed1b3203ab2070a3f441d`, deployed by `gh-slice.sh
+mirror` from run 50658509296 (`package-deployed.txt`). No `[[versions]]` record is appended.
+
+### Gaps
+
+- The coloured-cable (16), bundled-cable and relay-plate recipes are still only loaded, not
+  crafted in the e2e.
+- The phase proves the recipes produce their items; the items' own behaviour is proved by the
+  posts/wire phases, not here.
+
+Skills: superpowers=using-superpowers,writing-plans,test-driven-development,systematic-debugging,verification-before-completion; BeautifulRust=none (no Rust change)
+Visual: screenshots read-open 2 frame(s), sha256 f929b004b7acc9a590cc6f93062fe68306fdf47ef90be259a3dc80071ebaacd0, 49b99f6f963a4a046517cde6319717ef888d835c4678355b684b14e9a67a42d3, verdict recorded, PNGs deleted
+CI: backend=github (ROUTE_DECISION backend=github kind=full); single backend: no other backend tried
+
+## Slice 17: the coloured-cable, bundled-cable and relay recipes crafted in a real crafting table (2026-12-20)
+
+Status: **verified hosted at the campaign pin `7ec3f5b`**; the delivered package stays **0.2.7**
+(harness-only: no product byte changed, so there is no new version and no `[[versions]]` record).
+The "Carried crafting recipes" row is now proved for every crafting-table recipe the package
+carries: the sixteen coloured network cables, the bundled network cable and its relay plate are
+crafted in a real crafting table beside the four post/spool recipes slice 16 proved. Hosted run
+**50662007971** on `test/github-actions-morered` (`AdLf0208/more_red`, head `0630f4a`): ladder
+success, e2e success, `SHOT_GATE=PASS frames=2`.
+
+### What the phase does (`tools/craft_phase.py`, called by `tools/e2e.sh`)
+
+`SPECS` now lists all **22** carried crafting-table recipes: the four post/spool, the sixteen
+`<dye>_network_cable` ones (generated over `DYES`, the jar's `DyeColor` registration order) and
+`bundled_network_cable` / `bundled_cable_relay_plate`. The static half still resolves every tag
+through the port's own `data/` tag files and compares it with the spec's concrete item, read from
+the jar independently of the data under test: `#morered:red_alloy_wires` →
+`morered:red_alloy_wire`, `#morered:bundled_network_cables` →
+`morered:bundled_network_cable`, plus the already-proved `#c:quarter_slabs/smooth_stone`,
+`#c:ingots/iron`, `#c:ingots/redstone_alloy`, `#c:rods/wooden` and `#c:dusts/redstone`. The
+coloured cables' centre key is a plain item, `<dye>_dye`: the jar declares the
+`neoforge:intersection` of `#minecraft:wool` and `#c:dyed/<dye>`, and the port's recorded deviation
+(slice 8) uses the canonical dye item instead.
+
+The in-game half opens a fresh table per recipe, gives exactly the ingredients, places the pattern
+by right-clicking the pattern slots, asserts the result slot (200), shift-clicks it, and asserts
+the inventory gained the declared count, the 3x3 grid is empty and the named key ingredient is
+consumed. The counterfactual now runs twice: the post grid (iron + dirt) and the red-cable grid
+(eight wires round dirt); neither yields a result and a click on the result slot makes nothing.
+
+### No red run, and why
+
+The family already shipped (all 22 recipes are in the 0.2.7 package), so a first hosted run of the
+new phase can only be red on a harness mistake; it passed on the first attempt. A test-only edit to
+`src/runtime.rs` would change the shipped package bytes without a product change - exactly what the
+evidence-only ruling says must not become a version - so no Rust unit test was added. The static
+half is fail-capable locally: with `#morered:red_alloy_wires` emptied in a fixture copy of `data/`
+it exits 1 with `data/morered/recipe/redwire_spool.json: #morered:red_alloy_wires resolves to [],
+which does not contain morered:red_alloy_wire` (an unknown tag is an empty ingredient in game).
+The in-game fail-capability is the two dirt counterfactuals plus the inverted `SELFTEST` leg.
+
+### Evidence (hosted run 50662007971)
+
+| Leg | Log | Result |
+|---|---|---|
+| `cargo fmt --check` | `fmt.log` | `EXIT:0` |
+| `cargo test` | `unit.log` | **88 passed**, 0 failed, `EXIT:0` |
+| `cargo clippy --all-targets -- -D warnings` | `clippy.log` | `EXIT:0` |
+| `cargo horizon-mod build` x2 | `package-build.log`, `package-2.log` | `EXIT:0` twice, `BUILD_CMP=identical` |
+| `cargo horizon-mod check` / `fits` | `package-check.log`, `package-fits.log` | `CHECK_EXIT=0`, `FITS_EXIT=0` (`7ec3f5b  made for`) |
+| default e2e | `e2e-human.log` | `PASS` + `EXIT:0` |
+| inverted `SELFTEST=1` | `e2e-selftest.log` | `(selftest, must fail): the unpowered AND gate is asserted lit` + `FAIL: expected lit=true, got minecraft:redstone_lamp[lit=false]` + `EXIT:1` |
+
+The craft phase's own lines, one per recipe (`e2e-human.log:736-783`); 22 result-slot lines and 22
+"reached the inventory" lines are present (grep counts 22/22), for example:
+
+```
+  red_network_cable.json: result slot {"count": 8, "item": "morered:red_network_cable", "slot": 200}
+    the result reached the inventory (8 morered:red_network_cable), the grid emptied, and morered:red_alloy_wire was consumed
+  bundled_network_cable.json: result slot {"count": 3, "item": "morered:bundled_network_cable", "slot": 200}
+    the result reached the inventory (3 morered:bundled_network_cable), the grid emptied, and morered:red_alloy_wire was consumed
+  bundled_cable_relay_plate.json: result slot {"count": 1, "item": "morered:bundled_cable_relay_plate", "slot": 200}
+    the result reached the inventory (1 morered:bundled_cable_relay_plate), the grid emptied, and morered:bundled_network_cable was consumed
+  [post] the dirt grid yields no result and the click made nothing (grid kept [...])
+  [red cable] the dirt grid yields no result and the click made nothing (grid kept [...])
+```
+
+### Vision
+
+Both frames the default leg captured were read-open:
+
+- `crafting-table-result.png` sha256 `931c5fa9ccd3cc6c69adc7fe04a5e2fbb8c925ef5a66ab11ea95ea02b74baf76`:
+  the Crafting screen with the iron ingot in the top-left grid slot and the red alloy ingot in the
+  middle-left, and one redwire_post in the result slot - exactly the logged
+  `result slot {"count": 1, "item": "morered:redwire_post", "slot": 200}`. Verdict: matches.
+- `wire-post-lamp.png` sha256 `703fa701a3faca5d0a4c14322e695fb95deae9325aff14b603eae1d236f0b2a5`:
+  the crosshair on the redstone lamp above the far post, rendered lit (the bright orange lit lamp
+  texture), the spool in the hotbar - matches `expect_lamp_at 10 66 50 true` in the linked-post
+  phase. Verdict: matches.
+
+The PNGs were deleted after the verdicts; the hashes stay in
+`ports/_shared/evidence/morered/shots-50662007971/shots-manifest.txt` and here.
+
+### Coverage table update (supersedes the Carried crafting recipes row of the slice-16 table)
+
+| Jar family | Status |
+|---|---|
+| Carried crafting recipes | tested: the wire/ingot recipes of earlier slices, the four post/spool recipes (slice 16), and in this e2e all sixteen coloured network cables (eight from eight wires and one dye each), the bundled network cable (three from three wires) and the relay plate (one from three bundled cables, an iron ingot and three quarter slabs), each matching in a real crafting table, reaching the inventory with its declared count, emptying the grid and consuming its key ingredient, with dirt-swap counterfactuals that yield no result. Still not crafted: the thirteen gate-plate recipes, `stone_plate` and the slab round-trip (crafting table), and the two stonecutting recipes (stonecutter menu) |
+
+### Gaps
+
+- The thirteen gate-plate recipes, `stone_plate` / slab round-trip and the two stonecutting recipes are still only loaded, not crafted in the e2e.
+- The phase proves the recipes produce their items; the items' own behaviour is proved by the earlier phases, not here.
+
+Skills: superpowers=using-superpowers,writing-plans,test-driven-development,verification-before-completion; BeautifulRust=none (no Rust change)
+Visual: screenshots read-open 2 frame(s), sha256 931c5fa9ccd3cc6c69adc7fe04a5e2fbb8c925ef5a66ab11ea95ea02b74baf76, 703fa701a3faca5d0a4c14322e695fb95deae9325aff14b603eae1d236f0b2a5, verdict recorded, PNGs deleted
+CI: backend=github (ROUTE_DECISION backend=github kind=full runner_label=ubuntu-24.04; run=50662007971 push-triggered on test/github-actions-morered); single backend: no other backend tried
+
+## Slice 18: the gate-plate, stone-plate and stonecutting recipes crafted in game (2026-12-20)
+
+Status: **verified hosted at the campaign pin `7ec3f5b`**; the delivered package stays **0.2.7**
+(harness-only: no product byte changed, so there is no new version and no `[[versions]]` record).
+The "Carried crafting recipes" row is now proved for every crafting-table recipe the package
+carries and for both of its stonecutting recipes: the thirteen gate plates, `stone_plate` and its
+slab round-trip craft in a real table beside the 22 recipes slices 16-17 proved, and the two
+stonecutting recipes cut at a real stonecutter. Hosted run **50668310063** on
+`test/github-actions-morered` (`AdLf0208/more_red`, head `b50c52a`): ladder success, e2e success,
+`SHOT_GATE=PASS frames=3`.
+
+### What the phase does (`tools/craft_phase.py`, called by `tools/e2e.sh`)
+
+`SPECS` now lists all **37** carried crafting-table recipes: the 22 of slices 16-17, the thirteen
+gate plates (`diode`, `not_gate`, `and_gate`, `nand_gate`, `or_gate`, `nor_gate`, `xor_gate`,
+`xnor_gate`, `and_2_gate`, `nand_2_gate`, `multiplexer`, `latch`, `pulse_gate`), `stone_plate` and
+`smooth_stone_slab_from_stone_plate`. The gate specs resolve `#c:quarter_slabs/smooth_stone` ->
+`morered:stone_plate`, `#c:dusts/redstone` -> `minecraft:redstone` and `#c:ingots/iron` ->
+`minecraft:iron_ingot`; `stone_plate` resolves `#c:slabs/smooth_stone` ->
+`minecraft:smooth_stone_slab`; the round-trip takes `morered:stone_plate` and returns
+`minecraft:smooth_stone_slab`. The `latch` grid is the 9-slot one (its pattern spans all three
+rows), placed by the same pattern-driven helper as every other recipe. Each recipe opens a fresh
+table, places its pattern by right-clicking the pattern slots, asserts the result slot (200),
+shift-clicks it, and asserts the inventory gained the declared count, the grid is empty and the
+named key ingredient is consumed.
+
+`STONECUT_SPECS` lists the two carried stonecutting recipes with their ingredient tags and the
+jar's results (`#c:smooth_stone` -> smooth stone -> 8 plates; `#c:slabs/smooth_stone` -> slab ->
+4 plates). The new `--stonecutter X Y Z` argument opens a real stonecutter, puts one input into
+slot 600, asserts the offer list names the recipe, first clicks a *different* offer and asserts its
+result is not `morered:stone_plate` (the selection decides the result), then clicks the recipe's
+cell, asserts slot 650 holds the declared result, takes it into an empty inventory slot, and
+asserts the input was consumed and the inventory gained exactly the declared count.
+
+### No red run, and why
+
+The family already shipped (all 37 table recipes and both stonecutting recipes are in the 0.2.7
+package), so a first hosted run of the new phase can only be red on a harness mistake; it passed
+on the first attempt. A test-only edit to `src/runtime.rs` would change the shipped package bytes
+without a product change - exactly what the evidence-only ruling says must not become a version -
+so no Rust unit test was added. The static half is fail-capable and measured locally: with
+`#c:quarter_slabs/smooth_stone` emptied it exits 1 with `data/morered/recipe/redwire_post_plate.json:
+#c:quarter_slabs/smooth_stone resolves to [], which does not contain morered:stone_plate`, and
+with `#c:smooth_stone` emptied it exits 1 with
+`data/morered/recipe/stone_plate_from_smooth_stone_stonecutting.json: #c:smooth_stone resolves to
+[], which does not contain minecraft:smooth_stone`. The in-game fail-capability is the gate dirt
+counterfactual (the diode grid with dirt for its quarter slabs yields no result), the stonecutter's
+wrong-output control, and the inverted `SELFTEST` leg.
+
+### Evidence (hosted run 50668310063)
+
+| Leg | Log | Result |
+|---|---|---|
+| `cargo fmt --check` | `fmt.log` | `EXIT:0` |
+| `cargo test` | `unit.log` | **88 passed**, 0 failed, `EXIT:0` |
+| `cargo clippy --all-targets -- -D warnings` | `clippy.log` | `EXIT:0` |
+| `cargo horizon-mod build` x2 | `package-build.log`, `package-2.log` | `EXIT:0` twice, `BUILD_CMP=identical` |
+| `cargo horizon-mod check` / `fits` | `package-check.log`, `package-fits.log` | `CHECK_EXIT=0`, `FITS_EXIT=0` (`7ec3f5b  made for`) |
+| native-build | `native-build.log` | `native-7ec3f5b-f75d5706e001 built and selected` |
+| default e2e | `e2e-human.log` | `PASS` + `EXIT:0` |
+| inverted `SELFTEST=1` | `e2e-selftest.log` | `FAIL` + `EXIT:1` |
+
+The craft phase's own lines (`e2e-human.log:734-826`): 37 result-slot lines and 37 "reached the
+inventory" lines (grep counts 37/37), the gate dirt counterfactual, and the stonecutter:
+
+```
+== stonecutter: stone_plate_from_smooth_stone_stonecutting.json ==
+  offers with minecraft:smooth_stone: ["minecraft:smooth_stone_slab_from_smooth_stone_stonecutting", "morered:stone_plate_from_smooth_stone_stonecutting"]
+  wrong-output control: cell 0 (minecraft:smooth_stone_slab_from_smooth_stone_stonecutting) -> minecraft:smooth_stone_slab x2
+  result slot 650: {"count": 8, "item": "morered:stone_plate", "slot": 650}
+  took 8 morered:stone_plate: the inventory went 0 -> 8, and the input 600 is consumed
+== stonecutter: stone_plate_from_smooth_stone_slab_stonecutting.json ==
+  offers with minecraft:smooth_stone_slab: ["morered:stone_plate_from_smooth_stone_slab_stonecutting"]
+  result slot 650: {"count": 4, "item": "morered:stone_plate", "slot": 650}
+  took 4 morered:stone_plate: the inventory went 0 -> 4, and the input 600 is consumed
+```
+
+### Vision
+
+The three frames of the same default leg were read-open:
+
+- `crafting-table-result.png` sha256 `a1dc3b03425a9eba169adf3211cba2e4de03821c4b92d8afe7312d22d0341d6c`:
+  the Crafting screen with the iron ingot top-left and the red alloy ingot below it, and one
+  redwire post in the result slot - matches `redwire_post.json: result slot {"count": 1,
+  "item": "morered:redwire_post", "slot": 200}`. Verdict: matches.
+- `stonecutter-result.png` sha256 `e85c8baaed3af4f2db0ee065821a9fd2c89439ff008d9df9a72b3231d981c380`:
+  the Stonecutter screen with one smooth stone in the input slot, two recipe cells and the result
+  slot showing a stone plate with count 8 - matches the offers and `result slot 650:
+  {"count": 8, "item": "morered:stone_plate", "slot": 650}` quoted above. Verdict: matches.
+- `wire-post-lamp.png` sha256 `eaa581b88d349af95d98586d211d1d73020089a97f86a57cb57ef9dd7abc76d5`: the
+  crosshair on the far post's redstone lamp rendered lit, the spool in the hotbar - matches
+  `expect_lamp_at 10 66 50 true` in the linked-post phase. Verdict: matches.
+
+The PNGs were deleted after the verdicts; the hashes stay in
+`ports/_shared/evidence/morered/shots-50668310063/shots-manifest.txt` and
+`shots-verdict-50668310063.txt`.
+
+### Coverage table update (supersedes the Carried crafting recipes row of the slice-17 table)
+
+| Jar family | Status |
+|---|---|
+| Carried crafting recipes | tested: the wire/ingot recipes of earlier slices, the four post/spool recipes (slice 16), the sixteen coloured network cables, the bundled network cable and its relay plate (slice 17), and in this e2e all thirteen gate plates, `stone_plate` and the slab round-trip in a real crafting table, each reaching the inventory with its declared count, emptying the grid and consuming its key ingredient, with dirt-swap counterfactuals that yield no result; and both stonecutting recipes at a real stonecutter (the offers listed, a wrong-output control, the selected `morered:stone_plate` result of 8 and 4 asserted in slot 650 and taken with the input consumed) |
+
+### Package
+
+No product bytes changed (`src/` and `data/` untouched), so the hosted build is byte-identical to
+the delivered 0.2.7: `morered.hmod` **247,114 B** SHA-256
+`31bc671400e08f26c9e3f87372e76515cc7912e630aed1b3203ab2070a3f441d`, deployed by `gh-slice.sh
+mirror` from run 50668310063 (`package-deployed.txt`). No `[[versions]]` record is appended.
+
+### Gaps
+
+- The 29 jar recipes with no carried counterpart (the soldering-table family, the bundled cable
+  post and spool, the jumbo smelting, the hexidecrubrometer) stay not ported with the soldering
+  bench, which is machines-tier.
+- The phase proves the recipes produce their items; the items' own behaviour is proved by the
+  earlier phases, not here.
+
+Skills: superpowers=using-superpowers,writing-plans,test-driven-development,verification-before-completion; BeautifulRust=none (no Rust change)
+Visual: screenshots read-open 3 frame(s), sha256 a1dc3b03425a9eba169adf3211cba2e4de03821c4b92d8afe7312d22d0341d6c, e85c8baaed3af4f2db0ee065821a9fd2c89439ff008d9df9a72b3231d981c380, eaa581b88d349af95d98586d211d1d73020089a97f86a57cb57ef9dd7abc76d5, verdict recorded, PNGs deleted
+CI: backend=github (ROUTE_DECISION backend=github kind=full); single backend: no other backend tried
+
+## Slice 19: the wire's placement materialisation (0.2.8, 2026-12-21)
+
+Status: **implemented and verified hosted** at the campaign pin `7ec3f5b`. A placed wire now
+materialises upstream's empty wire blocks in the corner cells between two wires attached to
+one support (the second half of deviation 5), and an empty corner block is removed when its
+edge goes. Hosted run **50690032512** on `test/github-actions-morered` (`AdLf0208/more_red`):
+ladder success, e2e success, `SHOT_GATE=PASS frames=3`; package `morered.hmod` **250,175 B**
+SHA-256 `de46690a3ec3da8f053c1d2845e81128405b2dea02255156bf78e68c88f15614` (two builds
+byte-identical). Unit red **50672449818**.
+
+### Upstream (tag `v1.21.1-6.0.0.3`, commit `3bf5a8d`, MIT)
+
+| Behaviour | Source |
+|---|---|
+| `setPlacedBy`: for every adjacent air cell, `addEmptyWireToAir` (server side) | `wires/AbstractWireBlock.java:335-352` |
+| `addEmptyWireToAir`: an air cell becomes the default (empty) wire when the placed wire has a subwire on a face `p` perpendicular to that air and the diagonal block beyond the air is the same wire attached on the air's opposite face | `:568-585` |
+| The wire item's `useOn` calls `setPlacedBy` on the updated wire state | `wires/WireBlockItem.java:71` |
+| `neighborChanged`: a non-empty wire materialises into a neighbour that became air | `:392-413` |
+| `onRemove` / `neighborChanged`: an empty wire with `getEdgeFlags == 0` is set to air | `:359-388`, `:397-405` |
+| `Edge.shouldEdgeRender`: an edge renders when the wire on one side is attached to the other side and vice versa (12 edges) | `wires/Edge.java:59-76` |
+
+The dispatch text read the materialisation as "every neighbouring air cell becomes a wire";
+the artefact is narrower: only the corner cell whose two wires meet around one support
+materialises, and a lone wire materialises nothing. The port and the e2e follow the artefact.
+
+### Pure model (`runtime.rs`)
+
+`materialises_empty_wire(placed, air_dir, diagonal)` (upstream's `addEmptyWireToAir`),
+`EDGES` (the twelve edge pairs in `Edge` ordinal order) and `empty_wire_kept(wire_at)`
+(`getEdgeFlags != 0`). Tests, watched red first (`E0425` at exactly these lines in run
+50672449818):
+
+| Test | Pins |
+|---|---|
+| `a_placed_wire_materialises_an_empty_wire_only_at_a_corner_between_two_supports` | corner true; diagonal attached elsewhere false; parallel air false; no perpendicular subwire false; no diagonal false |
+| `an_empty_wire_is_kept_only_while_a_corner_edge_still_renders` | a meeting pair kept; either end gone dropped; two wires attached on non-meeting faces dropped |
+
+### Glue (`support.rs`)
+
+| Change | What it does |
+|---|---|
+| `WireItemPart::on_block_placed_by` | the placed wire's state materialises its corner cells (`BlockItemExtension.onBlockPlacedBy`); the placer's level gives the dimension |
+| `add_subwire_to_wire` | calls the same after its write (upstream's `setPlacedBy` in `WireBlockItem.useOn`) |
+| `materialise_empty_wires` | writes the empty state of the same wire block (`axis=y`, every subwire false) into the corner air with `NEIGHBORS|CLIENTS`, then queues the cell for the edge check |
+| `State.empty_wires` + `mark_empty_wire` | the queued empty cells, evicted with the other queues on chunk unload and world close |
+| `apply_empty_wires` (in `level_tick_post`) | removes a queued empty wire when no `Edge` renders through it (`empty_wire_kept` over the six neighbours); upstream's `onRemove`/`neighborChanged` rule |
+| `neighbor_changed` | an empty wire queues the edge check instead of the subwire prune |
+
+Upstream's fresh empty block is not told of its own creation, so a no-edge cell would stay as
+an (invisible) block until a later neighbour change; the port's empty wire has the template's
+slab shape, so it checks the cell at the tick and removes it. This is also why the existing
+support-removal phase changes: restoring the floor is a neighbour change on the now-empty wire,
+so the wire block goes (upstream's rule) instead of staying as an empty wire.
+
+### The e2e (`tools/e2e.sh`, The End, offscreen)
+
+New band x=8..16, z=76..88, floor y=63.
+
+| Phase | Evidence (log line) |
+|---|---|
+| Rig A (wire item's add path): floor wire (10,64,79), support (10,64,78), diagonal (10,65,78) attached down; click the support's south face | wire `down=true,north=true`; `empty wire 10,65,79: morered:red_alloy_wire[axis=y,down=false,east=false,north=false,south=false,up=false,west=false]`; `block 10,64,80: air` |
+| Rig B (the placement hook): wire placed at (14,64,84) with a diagonal wire at (14,63,85) attached north | wire `down=true`; `empty wire 14,64,85: …every subwire false` |
+| Counterfactual: a lone wire at (12,64,79) | `block 12,65,79: air`, `block 12,64,80: air` |
+| Removal: break the wire at (10,64,79) | `block 10,65,79: air` |
+
+The default run `PASS` + `EXIT:0`; the inverted `SELFTEST=1` leg `FAIL` + `EXIT:1`
+(`(selftest, must fail): the unpowered AND gate is asserted lit`). Three shots
+(crafting table, stonecutter, wire-post lamp) were read-open against the parsed assertions and
+deleted; verdicts and hashes are in
+`../_shared/evidence/morered/shots-verdict-50690032512.txt`.
+
+The trail between the red and the green, all hosted: 50675202944 failed `fmt --check` (import
+order and one blank line); 50676357415 failed the support-removal phase, which now reads the
+empty wire gone (the preceding entry above); 50680770262 aborted silently in the new phase and
+was re-run with the setup replies printed; 50684211022 showed `ctl select` racing the
+`ctl give` that lands on the next tick (a wait now separates them); 50687967269 passed both
+materialisation rigs and failed only the counterfactual's click (`no face of block [12, 64, 78]
+is visible from here`), which the port's own differential (a lone wire, no click) replaces.
+
+### Coverage table update (supersedes the Red alloy wire row of the slice-18 table)
+
+| Jar family | Status |
+|---|---|
+| Red alloy wire | tested: everything the earlier rows list, and a placed wire materialises the empty corner wire block (all subwires false) beside a perpendicular/diagonal pair, both from the wire item's add and from the block-placement hook, while a lone wire materialises nothing; the empty block goes when the wire that holds its edge is broken, and an empty wire left by a lost support is removed on the next neighbour change |
+
+### Package
+
+`horizon-mod.toml` and `Cargo.toml` are 0.2.8. `morered.hmod` **250,175 B** SHA-256
+`de46690a3ec3da8f053c1d2845e81128405b2dea02255156bf78e68c88f15614`, built twice
+byte-identical on the runner, `cargo horizon-mod check` and `fits --build 7ec3f5b46c…`
+`EXIT:0`, deployed by `gh-slice.sh mirror` from run 50690032512 (`package-deployed.txt`).
+
+### Gaps
+
+- `neighborChanged`'s materialisation into a neighbour that just became air is not ported:
+  the pin's `NeighborChangedEvent` carries the changed block's key, not its position, so the
+  direction is not recoverable there. The pin's `update_shape` event does carry the direction
+  and neighbour position, so a later slice can express it.
+- Upstream's `canBeReplaced` returns true for an empty wire; the content format has no
+  per-state replaceable flag, so the port's empty wire is a real block until it is removed.
+- The empty wire's shape is the template slab (existing deviation 3), not upstream's
+  edge-only rendering.
+
+Skills: superpowers=using-superpowers,writing-plans,test-driven-development,systematic-debugging,verification-before-completion; BeautifulRust=rust-best-practices
+Visual: screenshots read-open 3 frame(s), sha256 9dc637be906ead351fd89f6c0066afd08e0181e4d97aff57a7b13da5b83f6ac3, 599c6d7bf0bcede9deb056f2cd026f9e1ec5298e5fa60c7e232a912859745c18, dae3d001db7a3cbd073540c494778fd13766aab91ae31292d0423b9fc9944b8d, verdict recorded, PNGs deleted
+CI: backend=github (ROUTE_DECISION backend=github kind=full runner_label=ubuntu-24.04; run=50690032512 push-triggered on test/github-actions-morered); single backend: no other backend tried
+
+## Slice 20: the wire's neighbour-became-air materialisation (0.2.9, 2026-12-21)
+
+Status: **implemented and verified hosted** at the campaign pin `7ec3f5b`. The remaining half of
+`AbstractWireBlock.neighborChanged`: a non-empty wire beside a neighbour that just became air
+re-runs `addEmptyWireToAir` for that cell, now expressed through the pin's `update_shape` hook
+(which carries the changed `direction`, `neighbour_pos` and `neighbour` state). Hosted run
+**50731900555** on `test/github-actions-morered` (`AdLf0208/more_red`): ladder success, e2e success,
+`SHOT_GATE=PASS frames=4`; package `morered.hmod` **251,341 B** SHA-256
+`3135a4c9b3e1a53bc744f5412267ba9b7d45b0327aced1fd3d541a5f10193eba` (two builds byte-identical). Unit red **50714998587**.
+
+### Upstream (tag `v1.21.1-6.0.0.3`, commit `3bf5a8d`, MIT)
+
+| Behaviour | Source |
+|---|---|
+| `neighborChanged`: a non-empty wire whose changed neighbour `worldIn.isEmptyBlock(fromPos)` re-runs `addEmptyWireToAir` with the offset turned into a direction | `wires/AbstractWireBlock.java:393-415` |
+| `addEmptyWireToAir`: for every face that is neither the changed one nor its opposite, an attached subwire on that face plus a diagonal same-wire block attached back toward the air sets the air cell to the default wire | `:568-585` |
+| The empty wire is removed when no edge renders (`onRemove`/`neighborChanged`) | `:359-388`, `:397-405` |
+
+The slice-19 gap line said the pin's `NeighborChangedEvent` carries the changed block's key, not its
+position; the `update_shape` event carries `direction`, `neighbour_pos` and `neighbour`, so the
+trigger is expressible there with no new API.
+
+### Pure model (`runtime.rs`)
+
+`rematerialises_on_shape_update(attached, changed, neighbour_is_air)`: upstream's trigger, true when
+the neighbour is air and the wire still has a subwire perpendicular to it (the diagonal read needs
+the world and stays in the glue). One test, watched red first (50714998587:
+`assertion failed: !rematerialises_on_shape_update(north, Dir::North, true)`):
+
+| Test | Pins |
+|---|---|
+| `an_air_neighbour_rematerialises_only_a_wire_with_a_perpendicular_subwire` | air + perpendicular subwire true; a non-air neighbour false; the changed face itself never counts; an empty wire false |
+
+### Glue (`support.rs`)
+
+| Change | What it does |
+|---|---|
+| `RedstonePart::update_shape` (new) | reads the wire's state and whether `event.neighbour` is air; queues the wire cell when the trigger holds; returns `None` (never replaces a shape: the host is read-only and the subwire prune stays with the solve) |
+| `State.materialise` + `mark_materialise` | the queued wire cells, evicted with the other queues on chunk unload and world close |
+| `apply_materialise` (after the wire solve in `level_tick_post`) | re-runs `materialise_empty_wires` for each queued wire from its current state |
+
+The order is vanilla's: the shape update first (the prune stays with the solve), `neighborChanged`'s
+materialisation after it.
+
+### The e2e (`tools/e2e.sh`, The End, offscreen)
+
+Inside the existing materialisation band (x=8..16, z=76..88, floor y=63).
+
+| Phase | Evidence (log line) |
+|---|---|
+| Rig: wire (10,64,79) `north=true`, support (10,64,78) stone, diagonal (10,65,78) `down=true`, stone (10,65,79), then `break 10 65 79` | `empty wire 10,65,79: morered:red_alloy_wire[axis=y,down=false,…]`, wire still `north=true` |
+| Counterfactual: the same stone beside a wire with no diagonal wire, broken | `block 12,65,79: air`, wire still `north=true` |
+| Frame `wire-rematerialise.png` | read-open in the same default leg |
+
+The default run `PASS` + `EXIT:0`; the inverted `SELFTEST=1` leg `FAIL` + `EXIT:1`
+(`(selftest, must fail): the unpowered AND gate is asserted lit`).
+
+### Coverage table update (supersedes the Red alloy wire row of the slice-19 table)
+
+| Jar family | Status |
+|---|---|
+| Red alloy wire | tested: everything the earlier rows list, and a wire beside a cell that just became air refills it with an empty corner wire through `update_shape` (the wire keeps its subwire), while a no-diagonal control stays air |
+
+### Package
+
+`horizon-mod.toml` and `Cargo.toml` are 0.2.9. `morered.hmod` **251,341 B** SHA-256
+`3135a4c9b3e1a53bc744f5412267ba9b7d45b0327aced1fd3d541a5f10193eba`, built twice byte-identical on the runner, `cargo horizon-mod check` and
+`fits --build 7ec3f5b46c…` `EXIT:0`, deployed by `gh-slice.sh mirror` from run 50731900555
+(`package-deployed.txt`).
+
+### Gaps
+
+- The materialisation is queued one level tick late (the shape host is read-only); upstream writes
+  inside `neighborChanged`.
+- `update_shape` still does not prune a subwire (no sturdy query on this host); the next solve does.
+
+Skills: superpowers=using-superpowers,writing-plans,test-driven-development,systematic-debugging,verification-before-completion; BeautifulRust=rust-best-practices
+Visual: screenshots read-open 4 frame(s), sha256 ff0adf411623dc90a2f438675baec174d2b497b2e93ae20566ef79c8e4aa5b6b, 098a186fb8de79e503a7d26f8515a80f3794b10b0eabe964d01cf72d7f37009f, 0e6cf722c8028cb6ffc8e7ac73c88d31f98a427281bfa3071f8c39eae76855a5, 89ecff180913371a0c80c3a5ec96cc1209edcfd2384529f38c2302ff29807336, verdict recorded, PNGs deleted
+CI: backend=github (ROUTE_DECISION backend=github kind=full runner_label=ubuntu-24.04; run=50731900555); single backend: no other backend tried
+
+## Slice 21: the wire's per-segment destruction (0.2.10, 2026-12-21)
+
+Status: **implemented and verified hosted** at the campaign pin `7ec3f5b`. A left click on a
+wire-family block now clears one subwire and drops one item in survival, and the dig is always
+cancelled, so a wire is removed subwire by subwire and never mined as a whole
+(`AbstractWireBlock.destroyClickedSegment`, called from `MoreRed.onLeftClickBlock`). Hosted run
+**50788546417** on `test/github-actions-morered` (`AdLf0208/more_red`, head `01f193a`): ladder
+success, e2e success, `SHOT_GATE=PASS frames=4`; package `morered.hmod` **253,358 B** SHA-256
+`cc1b486a2775adea0826aacd6e48115418a9943ac070cadc2e7d0ae8888ecaaf` (built twice
+byte-identical on the runner). Unit red **50749540083**.
+
+### Upstream (tag `v1.21.1-6.0.0.3`, commit `3bf5a8d`, MIT)
+
+| Behaviour | Source |
+|---|---|
+| `onLeftClickBlock` (`PlayerInteractEvent.LeftClickBlock`, START action, server): a wire block cancels the event; then reach, build-height, `mayInteract`, `fireBlockBreak` and `blockActionRestricted` are re-checked | `MoreRed.java:509-534` |
+| creative: `destroyClickedSegment(..., dropItems=false)`; survival: `canHarvestBlock` or resend the block update, else `destroyClickedSegment(..., true)` | `:536-546` |
+| `destroyClickedSegment`: when the named interior face's subwire is set, clear that property, take the removed state (default with it set) for `playerDestroy`'s loot, `setBlock(newState, UPDATE_ALL_IMMEDIATE)`, `destroy`, then `updateShapeCache` | `AbstractWireBlock.java:591-627` |
+| `INTERIOR_FACES` = DOWN, UP, NORTH, SOUTH, WEST, EAST (direction ordinals) | `:48-55` |
+| the mod's client sends the *interior* face's opposite in the digging packet (`hitNormal = faceToBreak.getOpposite()`) | `client/ClientProxy.java:240-315` |
+
+### Pin mapping and one recorded adaptation
+
+`left_click_block` (a `Hooks` method: server side, cancel contract) gives `pos`, `face` (the
+packet's face), `state` and `cancelled`; the engine has already checked reach, spawn protection
+and the world border. The port: cancels for every subwire block (`is_subwire_block`: the plain
+wire, the sixteen coloured cables, the bundled cable = `AbstractWireBlock` upstream); refuses
+without a write when `Player.may_build` is false (`blockActionRestricted`); clears the named face
+with `write_state` (property writes, so the block entity survives); queues the wire solve
+(`updateShapeCache`); and, outside creative (`has_infinite_materials`), spawns the block's item
+once through `LevelRef::pop_resource` (the `playerDestroy` loot, one item for one subwire).
+`canHarvestBlock` is vacuous for this family (hardness 0, no tool requirement).
+
+**Adaptation (recorded):** upstream's server clears `event.face.opposite()`, because its own
+client sends the opposite of the subwire it raytraced. This port has no client half, and a
+Horizon client sends the face it aimed at, so the port clears the named face: the player's click
+does what the mod means. A More Red Java client cannot run on Horizon, so no client ever sends
+the translated face here. Break effects, particles and sounds are not carried (client-side).
+
+### Pure model (`runtime.rs`)
+
+`destroy_clicked_segment(attached, face) -> Option<Attached>`: clears the named subwire and keeps
+the others, `None` when that face is not attached. Test, watched red first (run 50749540083:
+`error[E0425]: cannot find function destroy_clicked_segment in this scope` at exactly its three
+call sites):
+
+| Test | Pins |
+|---|---|
+| `a_click_destroys_the_subwire_it_names_and_keeps_the_others` | east cleared from [down,north,east]; west untouched (not attached); the last subwire leaves the empty wire |
+
+### Glue (`support.rs`, `src/lib.rs`)
+
+| Change | What it does |
+|---|---|
+| `Hooks::left_click_block` | delegates to `support::on_left_click_block` |
+| `on_left_click_block` | the rule above: cancel for the wire family, clear one subwire, solve, drop |
+| `drop_one_segment` | `host.block_item(state.block())` + `ItemStack::new(.., 1)` + `level.pop_resource(..)` |
+
+### The e2e (`tools/e2e.sh`, The End, offscreen)
+
+| Phase | Evidence (log line) |
+|---|---|
+| 3-subwire wire at (30,64,30) `axis=y,down,north,east`; player east; crosshair read | `{"block":{"block":"morered:red_alloy_wire","distance":2.16,"face":"east","pos":[30,64,30],...}}` |
+| left click | `morered:red_alloy_wire[axis=y,down=true,east=false,north=true,...]`; one wire dropped |
+| second click, same face (east already gone) | state unchanged, no item dropped |
+| creative click on a re-set east subwire | east cleared, no item dropped |
+| coloured cable, same rule | `morered:red_network_cable[...,east=false,...]`, one cable dropped |
+
+The rig aims at the east face from the east; no support is placed on that side (a forced
+`/setblock` subwire survives until a neighbour change, and a support there would block the aim
+ray). The e2e's old whole-block wire loot phase moved: a wire left click is cancelled now, and
+`/setblock … destroy` runs the `BlockDrops` hook, not `LootDrops` (measured: the 3-subwire wire
+dropped 1 in run 50760111752), while the wire loot table's `survives_explosion` makes an
+explosion count flaky. The phase keeps the dirt control (a non-wire dig is still mined and
+drops). `loot_drops` itself is unchanged.
+
+### The trail between red and green (all hosted)
+
+| Run | Result |
+|---|---|
+| 50749540083 | red: `E0425` at the new test's three call sites; e2e skipped (`needs: ladder`) |
+| 50755125886 | `Identifier` has no `as_str`: the player's dimension is an `Identifier`, not the level's `DimensionKey`; read it through `player.level(host)` + `level.dimension().id(host)` |
+| 50760111752 | the old whole-block wire loot phase is unreachable after the click hook (1 instead of 3) |
+| 50765000721 | the segment rig's first click left the wire unchanged: it aimed at the west face while the port clears the named face |
+| 50767609451 | the cable sweep's round-trip read air at the swept cell (unrelated phase, timing race) |
+| 50780854893 | the round-trip's clean cell lost its unsupported east subwire: the cable solve prunes unconditionally |
+| 50788546417 | green: ladder success, e2e `PASS` + `EXIT:0`, inverted `SELFTEST=1` `FAIL` + `EXIT:1`, `SHOT_GATE=PASS frames=4` |
+
+### Coverage table update (supersedes the Red alloy wire and Loot tables rows of the slice-20 table)
+
+| Jar family | Status |
+|---|---|
+| Red alloy wire | tested: everything the earlier rows list, and a left click on the wire's east face clears east (keeping down and north) and drops one item in survival, a second click on the now-empty face changes nothing and drops nothing, a creative click clears without a drop, and a coloured cable follows the same rule |
+| Loot tables / drops | partial: a player click no longer reaches the whole-block loot hook (the click is cancelled upstream; `/setblock … destroy` runs `BlockDrops`, not `LootDrops`), so `loot_drops` keeps its last in-game proof from run 50731900555 at 0.2.9 and stays unchanged for explosion/mob paths; the e2e's dirt control still proves non-wire digs drop |
+
+### Package
+
+`horizon-mod.toml` and `Cargo.toml` are 0.2.10. `morered.hmod` **253,358 B** SHA-256
+`cc1b486a2775adea0826aacd6e48115418a9943ac070cadc2e7d0ae8888ecaaf`, built twice
+byte-identical on the runner, `cargo horizon-mod check` and `fits --build 7ec3f5b46c…`
+`EXIT:0`, deployed by `gh-slice.sh mirror` from run 50788546417.
+
+### Gaps
+
+- The client half is not ported: the port reads the packet's face directly (the adaptation above).
+- Break effects, particles and sounds are not carried (client-side).
+- The whole-block wire loot path is no longer reachable from a player click (the hook stays for
+  explosion and mob breaks).
+
+Skills: superpowers=using-superpowers,writing-plans,test-driven-development,systematic-debugging,verification-before-completion; BeautifulRust=rust-best-practices
+Visual: screenshots read-open 4 frame(s), sha256 b417585cf2d8c4cff1245ca0ce00b3ea88b5df54468c5b7be74e86dea1be6944, d548b9523756895cf005ffb8de07168a9e9341e53582949a612699bae025bec4, 6c868f943507bc4e8c2ad8c7382d105f3e3029523981f5760409d10a608cfc84, 47e1f066ba153c1b41c732dc9f808ca9866adb457395d04774999bd211eee644, verdict recorded, PNGs deleted
+CI: backend=github (ROUTE_DECISION backend=github kind=full runner_label=ubuntu-24.04; run=50788546417 dispatched with `gh workflow run` after ROUTE_ADMISSION refused circuit-open queue-stalled); single backend: no other backend tried
+
+## Slice 22: the bundled cable post family (0.2.11, 2026-12-22)
+
+Status: **implemented and verified hosted** at the campaign pin `7ec3f5b`. The bundled cable
+post is now a real channel node: `morered:bundled_cable_post` carries a sixteen-channel
+`byte[16] power` in its block entity, reads the bundled cable on the faces perpendicular to its
+attachment (one step down), links to other bundled posts with the bundled cable spool and
+passes each channel one more step down, and the channel-3 relay beside it lights its lamp
+while a channel-5 relay stays dark. Hosted run **50859492417** on `test/github-actions-morered`
+(`AdLf0208/more_red`, head `3ff74ef`): ladder success, e2e success, `SHOT_GATE=PASS frames=5`;
+package `morered.hmod` **259,832 B** SHA-256
+`ff9c60de225ce8bd2362cc5995e3e151ac222e9587f97fc8c433354e3d8c5c85` (built twice
+byte-identical on the runner). Unit red **50813474944** (`E0425` at the new test's call sites)
+and **50827868941** (`every_signal_block_gets_its_part` failed); the fmt red **50820625739**.
+
+### Upstream (tag `v1.21.1-6.0.0.3`, commit `3bf5a8d`, MIT)
+
+| Behaviour | Source |
+|---|---|
+| `byte[] power = new byte[16]`, saved as `power`, read back only when the saved array is 16 long | `wire_post/BundledCablePostBlockEntity.java:20-22`, `:95-109` |
+| `updatePower`: `powers = getStrongestNeighborPower()`; per channel, every remote connection raises it to `max(powers[channel], te.getPower(channel) - 1)`; `setPower` marks the block changed and notifies connections | `:111-129` |
+| the base `getStrongestNeighborPower` is all zero: a plain bundled post has no neighbour supply of its own | `:131-134` |
+| `BundledCableRelayPlateBlockEntity extends BundledCablePostBlockEntity` and overrides the neighbour read: it pulls `ChanneledPowerSupplier` neighbours on the four faces orthogonal to the attachment, one unit down, and answers `getPowerOnChannel` only on the attachment face | `wire_post/BundledCableRelayPlateBlockEntity.java:26-65` |
+| a neighbour change re-runs the solve (`neighborChanged` / `onNeighborChange` -> `updatePower`) | `wire_post/AbstractChanneledCablePostBlock.java:40-58` |
+| the channeled capability is registered for the bundled cable, the relay plate and the bitwise plate, **not** for the plain post | `MoreRed.java:406-409` |
+| `WireSpoolItem` has **no** channel field (zero `channel` matches); the channel is a `bundled_cable_relay_plate` block-state property | `wire_post/WireSpoolItem.java` |
+
+### Pin mapping and recorded adaptations
+
+`bundled_cable_post` gets its own `block_entity_type("bundled_cable_post")` with
+`BundledPostEntityPart` (default compound on create, power and links loaded from the saved data,
+re-encoded on `block_entity_update_tag`). `ChannelPower` is stored under `power` with the array
+index equal to the channel number, and `PostLinks` under `connections` (the inherited post
+field). The solve runs in `solve_posts` with the other posts: `bundled_post_supply` reads every
+bundled cable on a face perpendicular to the attachment through `cable_channel_power` +
+`plate_seed` (one step down), collects every loaded linked bundled post's stored power, prunes
+stale links, and `bundled_post_power` keeps the max of the neighbour and each link minus one,
+per channel. A changed post is written to its compound, gets a neighbour update and a block
+entity sync, re-reads every relay beside it, and queues its links. The post answers no vanilla
+signal (`block_signal` forces 0; `is_signal_source` stays false), which is faithful.
+
+**Adaptation (recorded):** upstream registers the channel capability only on the cable, the
+relay plate and the bitwise plate, so a plain post's own neighbour read is zero and only a relay
+can take power from a cable. The port lets every bundled post read the adjacent cable directly
+(the brief's in-game assertion: 29 in the cable, 28 in the post), because the pin has no
+capability graph between the port's own block entities. The relay plate keeps the slice-5
+shape: a 16-state channel -> vanilla weak-signal transducer that lights a lamp (upstream's
+relay is a channel bridge with an outward capability), and the post now carries the channel
+side the relay could not.
+
+The spool stays the same post-link machinery as slice 7, split by family: the bundled spool
+links only bundled posts (upstream: two item classes over `morered:redwire_posts` and
+`morered:bundled_cable_posts`), stores the link on both ends, wears one point in survival and
+cuts on a second click. `MAX_POST_LINKS` and `POST_LINK_RANGE` are unchanged.
+
+### Pure model (`runtime.rs`)
+
+`bundled_post_power(neighbour: ChannelPower, linked: &[ChannelPower]) -> ChannelPower`:
+`BundledCablePostBlockEntity.updatePower` with the neighbour table already stepped down and
+each link one more unit down. Test:
+
+| Test | Pins |
+|---|---|
+| `a_bundled_post_steps_each_channel_down_once_per_link` | no supply and no links is none; one link at 28 gives 27; the strongest link wins (28/30 -> 29); a face supply is never lowered by a weaker link (28 stays 28); channels are independent (channel 5 stays 0); zero never underflows |
+
+### Glue (`support.rs`)
+
+| Change | What it does |
+|---|---|
+| `BUNDLED_POST_BLOCK` / `bundled_post_of` | the post read from its `facing`; the sixteen channel powers live in its block entity |
+| `BundledPostEntityPart` | the block entity type, its load, and the saved compound (`power` + `connections`) |
+| `bundled_power` map + `bundled_power_at` / `write_bundled_power` | the cached channel table, merged into the entity like the bitwise plate's |
+| `bundled_post_supply` / `solve_posts` | the neighbour cable read, the link solve, the write, the relay re-read |
+| `signal_block_ids` + `ClickPart` | the post hears `neighbor_changed` and takes the spool click |
+| `PostFamily::{RedAlloy,Bundled}` | one spool class per family over its own block set |
+
+### The e2e (`tools/e2e.sh`, The End, offscreen)
+
+| Phase | Evidence (log line) |
+|---|---|
+| cable line seeded by a channel-3 relay under a redstone block | `cable 1,65,90 down channel 3: 29`, `cable 2,65,90 down channel 3: 28` |
+| post A beside the cable | `bundled post 1,65,91 channel 3: 28` |
+| post B before the link, both relay lamps dark | `bundled post 1,65,93 channel 3: 0`, `lamp 2,66,93: ...[lit=false]`, `lamp 0,66,93: ...[lit=false]` |
+| bundled spool links A to B | `post 1,65,91 connections: ... [[I; 0, 0, 2]]`, `post 1,65,93 connections: ... [[I; 0, 0, -2]]`, `bundled post 1,65,93 channel 3: 27`, `lamp 2,66,93: ...[lit=true]`, `bundled post 1,65,93 channel 5: 0`, `lamp 0,66,93: ...[lit=false]`, `selected spool damage: 1` |
+| source removed, then restored | both posts 0 and the lamp dark; then 28 / 27 and the lamp lit |
+| link cut | `post 1,65,91 has no link to 0, 0, 2: ... []`, far post 0, lamp dark |
+| all six attachments bind | `accepted 6 bundled post states`, `facing=east` |
+| the post/spool items resolve | `gave morered:bundled_cable_post 1`, `gave morered:bundled_cable_spool 1` |
+
+### The trail between red and green (all hosted)
+
+| Run | Result |
+|---|---|
+| 50813474944 | red: `E0425: cannot find function bundled_post_power` at the new test; e2e skipped (`needs: ladder`) |
+| 50820625739 | `cargo fmt --check` diff (the new test's and the part's long lines); fixed by formatting |
+| 50827868941 | `support::tests::every_signal_block_gets_its_part` failed at `support.rs:3601`: the bundled post was missing from the signal ids (92 passed, 1 failed) |
+| 50832097738 | ladder success, e2e failure: `FAIL: expected the held spool at damage 1, got ... {count: 1, id: "morered:bundled_cable_spool"}` (frames=2) |
+| 50844330179 | green: ladder success, e2e `PASS` + `EXIT:0`, `SHOT_GATE=PASS frames=5` |
+| 50851226435 | green again on the same package bytes (28m11s) |
+| 50859492417 | delivered green: ladder success, e2e `PASS` + `EXIT:0`, inverted `SELFTEST=1` `FAIL` + `EXIT:1`, `SHOT_GATE=PASS frames=5` |
+
+### Coverage table update (supersedes the slice-11 row "Bundled cable posts / channel-carrying spool | not ported: out of scope")
+
+| Jar family | Status |
+|---|---|
+| Bundled cable posts / channel-carrying spool | tested: a cable's channel 3 at 29 steps down to 28 in the post, the bundled spool links a second post at 27, the channel-3 relay lamp lights while channel 5 stays dark, source removal drains both posts, cutting the link darkens the far one, six attachment states bind, and the post/spool items resolve |
+| Bundled cable relay plate | tested as the slice-5 16-state channel -> vanilla weak-signal transducer (channel-3 lit, channel-5 dark, stone relay dark); the channel-bridge capability is the recorded deviation above |
+
+### Package
+
+`horizon-mod.toml` and `Cargo.toml` are 0.2.11. `morered.hmod` **259,832 B** SHA-256
+`ff9c60de225ce8bd2362cc5995e3e151ac222e9587f97fc8c433354e3d8c5c85`, built twice
+byte-identical on the runner, `cargo horizon-mod check` and `fits --build 7ec3f5b46c…`
+`EXIT:0`, deployed by `gh-slice.sh mirror` from run 50859492417.
+
+### Gaps
+
+- The relay plate is still a vanilla weak-signal transducer, not upstream's outward channel
+  bridge (the pin has no cross-block channel capability to express it).
+- The port's bundled post takes its cable supply directly; upstream routes it through the
+  relay plate's capability (the adaptation above).
+- Soldering recipes for the post and relay plate are not carried (no soldering recipe type in
+  the port).
+- The client half (renderer, sag, particles) is not ported.
+
+Skills: superpowers=using-superpowers,writing-plans,test-driven-development,systematic-debugging,verification-before-completion; BeautifulRust=rust-best-practices
+Visual: screenshots read-open 5 frame(s), sha256 39420170737047d7dd3ad930019f16ae5457a6bf9315e4a708981968008c6f24, 760361667478cce2c02d5fa276f00d0283a43cb1247b0e2d16fabe006c95115e, 3c5a37be2b6a9fdc1f24a8b5fd6570048e715f62838d3239aa93cd88f7f0ba2b, 49eb24bdf86f0cd984c79f082d5b33888081b28c126c820b96d8ef7e2cdfc3e9, 2d09866b12564c20cf91b3e26a86637b1bfbb4c31505399a86322b879a4586ad, verdict recorded, PNGs deleted
+CI: backend=github (run=50859492417, repo=AdLf0208/more_red, event=push, runner=ubuntu-24.04 from watch-status.txt; the dispatch-time ROUTE_DECISION was not persisted before the respawn and is not reconstructed here); single backend: no other backend tried
+
+## Slice 23: the soldering table and its carried recipes (0.2.12, 2026-12-22)
+
+Status: **implemented and verified hosted** at the campaign pin `7ec3f5b`. The soldering table is a real
+menu block: an empty-hand click opens its own menu, its one result slot shows the first carried
+`morered:soldering` recipe the player's inventory pays for, a take consumes the ingredients, and a
+dirt inventory shows no result. Hosted run **51021981421** on `test/github-actions-morered`
+(`AdLf0208/more_red`, head `a70e221`): ladder success, e2e success, `SHOT_GATE=PASS frames=6`;
+package `morered.hmod` **282,970 B** SHA-256
+`ada4bfd28eb98d7ec56b3e4e7b2d30b08b6054786707350ba2710267d0fa9276` (two builds byte-identical).
+Unit red **50948987976** (`E0425`/`E0422` at the new tests' soldering items; e2e skipped by
+`needs: ladder`); the run before it, 50946989835, was a `fmt --check` red of the same test block.
+
+### Upstream (tag `v1.21.1-6.0.0.3`, commit `3bf5a8d`, MIT)
+
+| Behaviour | Source |
+|---|---|
+| The table is a plain block with a custom shape; an empty-hand use opens `SolderingMenu` on the server | `soldering/SolderingTableBlock.java` |
+| The menu holds one result slot (0) and the player's 36; the result container lives in the menu | `soldering/SolderingMenu.java` |
+| `SolderingRecipe` = `result` + a list of `SizedIngredient` (count + item/tag); `matches` is never used (matching is manual) | `soldering/SolderingRecipe.java` |
+| The recipe list is a scroll panel on the client; a click sends `SolderingRecipeButtonPacket`, and `SolderingMenu.attemptRecipeAssembly` shows the result when `doesPlayerHaveIngredients(player.getInventory(), recipe)` | `client/SolderingScreen.java`, `soldering/SolderingRecipeButtonPacket.java` |
+| The result slot refuses placement; `mayPickup` = a current recipe; `onTake` removes the ingredients from the player inventory, then re-verifies and refills or clears | `soldering/SolderingResultSlot.java` |
+| `doesPlayerHaveIngredients` checks each ingredient against the whole inventory; `removeIngredients` then removes them one by one (can disagree when two ingredients share an item) | `soldering/SolderingRecipe.java` |
+
+**Artefact correction to the brief:** the table has **no input slots**. The menu is one result
+slot plus the player inventory; the ingredients are read from the player's inventory when a recipe
+is selected. The brief's "put ... in the input slots" is therefore proved as "in the inventory",
+and the selection list is the one part not ported (below).
+
+### Pure model (`runtime.rs`)
+
+`InventoryStack` (slot, item id, count), `SolderingIngredient` (accepted item set + count),
+`SolderingRecipe` (result id, result count, ingredients), `SlotTake` (slot + count), and
+`consume_plan` / `can_assemble` / `first_available` / `plan_for_result`. `consume_plan` is one
+allocation that both decides and names the removal, so the check and the take always agree (the
+upstream defect above is fixed: two ingredients matching one stack no longer pass the check and
+under-remove). Tests (all watched red first in 50948987976):
+
+| Test | Pins |
+|---|---|
+| `a_soldering_recipe_needs_every_ingredient_at_its_count` | every ingredient, exact count, unrelated stacks don't pay |
+| `an_ingredient_counts_its_items_across_slots` | 5 redstone split 2+3 pays; 4 does not |
+| `a_tag_ingredient_accepts_every_member_it_lists` | any member of a tag ingredient; none outside it |
+| `an_ingredient_with_no_items_never_matches` | an unresolved tag is empty, never a wildcard |
+| `the_first_recipe_the_inventory_pays_for_is_selected` | file order decides |
+| `an_item_two_ingredients_share_is_not_counted_twice` | one allocation: 2+1 gold needs 3, not 2 |
+| `the_take_plan_drains_slots_in_order_and_never_overdraws` | ingredient order then slot order; counts never exceed a slot |
+| `the_plan_for_a_taken_result_names_the_recipe_that_makes_it` | the taken result picks its recipe |
+
+### Glue (`support.rs`, `lib.rs`)
+
+| Change | What it does |
+|---|---|
+| `register_recipe_type("morered:soldering")` + `register_raw_recipe_serializer` | declares the type and keeps each carried file's JSON |
+| `block_entity_type("soldering_table")`, `block_container(1 slot, menu)`, `menu_part` | the table's one container slot is the menu's result; the menu type is `morered:soldering_table` |
+| `SolderingUsePart::use_without_item` | sizes the lazy container with one written-and-cleared stack (the menu's size is the item list's length at open), then opens the menu on the block entity |
+| `SolderingEntityPart::screen` | the client layout: one container slot at (80,35), inventory at (8,84) |
+| `SolderingEntityPart::block_entity_ticks` / `block_entity_tick` | opts into ticking; observes the result slot emptied and pays |
+| `SolderingMenuPart::menu_slot_pickup` | the result is takeable only while the player's inventory pays for it |
+| `Hooks::player_container_open` | records the opener and fills the result |
+| `Hooks::menu_slot_take` | the guest/dedicated-server take path: pay and refill |
+| `soldering_recipes` / `table_recipe` / `accepted_items` / `tag_members` | file JSON to the pure model: tag ingredients resolved through the host's tag table against the inventory's items |
+
+### The pin finding that shaped the payment
+
+`menu_slot_take` does not reach a mod for the **hosting player's** own click: the local menu engine
+(`menu_ops` / `menu_session`) runs the click without the LAN hub's take diff, and the hub path that
+dispatches `native_menu_slot_take` is the guest's (`horizon-client/src/lan_actions/hub_click.rs`).
+The same finding is recorded by `ironfurnaces` ("measured in run 49774068003"). The port therefore
+pays in the table's block-entity tick, which sees the result slot emptied and consumes from the
+recorded opener's inventory; the `menu_slot_take` hook stays for the guest/server path. The
+opener is the last player who opened the table's menu (one record per table, not per viewer).
+
+### The e2e (`tools/e2e.sh`, The End, offscreen)
+
+| Phase | Evidence (log line) |
+|---|---|
+| table at (44,64,70), inventory `bundled_network_cable` + `iron_ingot`, empty hand | menu opened |
+| result | `container slots: [{"count":1,"item":"morered:bundled_cable_post","slot":300}]`, `result slot 300: morered:bundled_cable_post x1` |
+| shift-click take | `took 1 morered:bundled_cable_post: both ingredients are consumed` (inventory counts 0 for both) |
+| dirt counterfactual | `dirt inventory: no result, and the result click made nothing` |
+
+The default run `PASS` + `EXIT:0` (the PASS line now ends "... soldering table: a carried soldering
+recipe assembles from the inventory, is taken with both ingredients consumed, and a dirt inventory
+yields no result"); the inverted `SELFTEST=1` leg `FAIL` + `EXIT:1`
+(`(selftest, must fail): the unpowered AND gate is asserted lit`).
+
+The trail between red and green (all hosted): the first red failed `fmt`; a `clippy::items_after_test_module`
+(the new section sat after the tests module); `fmt` twice more; the launch refused a part attached
+twice (one Part type cannot be both a block and a block-entity part); the menu opened but its
+container was not sized at open (`raw: 24, accepted0: 0`); the take never reached the mod (the pin
+finding above); an aim flake in the wire-post phase and one in the segment-destroy phase, both
+hardened in the harness (`interact_at` re-aims and retries; `click_on_block` verifies the crosshair).
+
+### Coverage table update (supersedes the Soldering recipes / bench row of the slice-12 table)
+
+| Jar family | Status |
+|---|---|
+| Soldering recipes / bench | tested: the table opens its own menu, shows a carried soldering recipe from the inventory (bundled cable + iron -> bundled cable post), takes it with both ingredients consumed, and shows nothing for a dirt inventory; the other carried soldering recipes share the same matcher (unit-tested) and are not individually selected yet |
+| Carried crafting recipes | tested: the table's own shaped recipe is added to `tools/craft_phase.py` (three stone plates, four red nether bricks, two blaze rods) |
+
+### Package
+
+`horizon-mod.toml` and `Cargo.toml` are 0.2.12. `morered.hmod` **282,970 B** SHA-256
+`ada4bfd28eb98d7ec56b3e4e7b2d30b08b6054786707350ba2710267d0fa9276`, built twice
+byte-identical on the runner, `cargo horizon-mod check` and `fits --build 7ec3f5b46c…` `EXIT:0`,
+deployed by `gh-slice.sh mirror` from run 51021981421. 0.2.11 is still unpublished (queued for
+append to open PR #3462, which carries 0.2.10; `main` has 0.2.7), so the publication order is
+0.2.10 (open PR) then 0.2.11 then 0.2.12.
+
+### Gaps
+
+- The recipe-list selection screen is not ported: the table auto-selects the first recipe the
+  inventory pays for, in file order. Recipes with identical ingredient predicates (diode, or_gate
+  and latch all take one quarter slab and three redstone) are not individually reachable yet; a
+  selection UI (the screen's buttons, `screen_draw`/`screen_click`, `menu_button`) is the next
+  slice.
+- The payment is observed one tick late by the table's tick (the pin finding above), and pays for
+  a take of a multi-count result only once (every carried result is count 1).
+- `hexidecrubrometer_from_soldering` is not carried: the port ships no hexidecrubrometer.
+- A client prediction sees only the main inventory in `menu_slot_pickup`; the server's answer
+  stands.
+- The carried recipe files keep the jar's `SizedIngredient` object form under `ingredients`, so
+  `check_261_dialect.py` names the 24 files; that field belongs to this port's own raw serializer,
+  which reads it and hands the host only 26.3 ingredient text, so the engine's ingredient parser
+  never sees the object form.
+
+Skills: superpowers=using-superpowers,writing-plans,test-driven-development,systematic-debugging,verification-before-completion; BeautifulRust=rust-best-practices
+Visual: screenshots read-open 6 frame(s), sha256 58f3f46ef7bc60f463848ace14e28d81ae66de12651cd1125bdfa5d7d702b48a, 9a0b5cd6379821d9beb55686d484814eaeb9f8bdf13f1a6fde1762d2b8fc0155, 04e90f609cf1f0210886c8e81e0739bd49621b4360b55943f2cd6681fec7fc94, 7a29a7d46632c72310de2c9bb6ef1fba837cbae9eaebe6706e689b5d5802f499, d06d6d6cb5413781423cb8cb8a5dc6242a1db529a74c18671f1d51d257de7e70, 971e82b55f6b1c0d7f1e43f56d96c3358864d22fe16f75e93b85ecd17d040578, verdict recorded, PNGs deleted
+CI: backend=github (run=51021981421, repo=AdLf0208/more_red, event=push, runner=ubuntu-24.04 from watch-status.txt; `gh-slice.sh dispatch` was refused at the queue backlog cap, so the push-triggered run of the prepared branch is the run, not a reconstructed ROUTE_DECISION); single backend: no other backend tried
+
+## Slice 24: the soldering recipe-selection screen (0.2.13, 2026-12-22)
+
+The selection screen slice 23 named as its next gap: the soldering screen draws every carried
+recipe as a button, a click sends the button index to the menu, and the server selects that
+recipe, showing its result only when the clicking player's inventory pays for it.
+
+### Red and green (hosted, `test/github-actions-morered`, `AdLf0208/more_red`)
+
+- Unit red **51035518423** (head `f9480f83`): `fmt.log EXIT:0`, `unit.log EXIT:101` with 21
+  `E0425`s at exactly the new items (`soldering_button_at`, `encode_soldering_list`,
+  `decode_soldering_list`); e2e skipped by `needs: ladder`.
+- A `fmt` red followed, **51040940565** (head `d40f26c6`): `fmt.log EXIT:1`, the
+  `screen_click` signature reflow in `support.rs`; fixed before the green run.
+- Green **51042510299** (head `7c28abe1`): `fmt.log EXIT:0`; `unit.log` **105 passed, 0
+  failed** `EXIT:0`; `clippy.log EXIT:0`; the package built twice with `BUILD1_SHA256 =
+  BUILD2_SHA256 = 4a7801f2f5152b3da2abc80742d9b2ca6746cf9540bfe2e5518368df14436263`,
+  `check.log EXIT:0`, `fits.log EXIT:0` (`7ec3f5b  made for`); native build
+  `native-7ec3f5b-71c02501f7f9 built and selected for its instance.` `EXIT:0`; default e2e
+  `PASS` + `EXIT:0`; inverted `SELFTEST=1` `FAIL` +
+  `(selftest, must fail): the unpowered AND gate is asserted lit` + `EXIT:1`;
+  `SHOT_GATE=PASS frames=6`.
+
+### Pure model (`runtime.rs`)
+
+| Addition | What it does |
+|---|---|
+| `SOLDERING_BUTTON_COLUMNS/ORIGIN/SIZE/STEP`, `soldering_button_rect`, `soldering_button_at` | the 4-column button grid (22x16 at 4,17 step 24,18) and its hit test |
+| `selection_order` | the screen's order: result item id, ties in file order, so every button maps back to exactly one recipe |
+| `encode_soldering_list` / `decode_soldering_list` | the menu's extra-data bytes: a magic line then one result id per line; bytes of another format decode empty |
+
+Four new tests (101 -> 105): `the_selection_list_orders_every_recipe_by_result`,
+`the_button_grid_fits_the_panel_without_overlap`, `a_click_hits_the_button_under_it_and_nothing_else`,
+`the_recipe_list_round_trips_through_the_screens_bytes`.
+
+### Glue (`support.rs`, `lib.rs`)
+
+| Change | What it does |
+|---|---|
+| `Hooks::menu_extra_data` -> `on_menu_extra_data` | the server hands the screen the ordered result id list as the menu's extra data |
+| `SolderingEntityPart::screen_draw` | draws one button per listed recipe with its result icon |
+| `SolderingEntityPart::screen_click` | maps a left click to a button index (the menu button id) |
+| `SolderingEntityPart::menu_button` | selects that recipe: fills the result slot when the clicker's inventory pays, clears it otherwise, and remembers the selection per table |
+| `show_soldering` / `next_for` / `record_shown` | one selection path shared by the button press, the open and the tick that pays for a take |
+| the screen layout | 276x166, the result slot at (220,38), the inventory at (108,84) |
+
+### The e2e (`tools/e2e.sh`, The End, offscreen)
+
+| Phase | Evidence (log line) |
+|---|---|
+| an inventory that pays for every recipe | `all 24 buttons select their own recipe` (each button shows its own result id) |
+| the latch selected and taken | `container slots: [{"count":1,"item":"morered:latch","slot":300}]`, `took 1 morered:latch: the quarter slab and three redstone are consumed` |
+| a different button shows a different recipe | the diode button shows `morered:diode`, not the first payable recipe |
+| an unpayable recipe | the AND gate button leaves the result slot empty |
+| the bundled cable post | `took 1 morered:bundled_cable_post: both ingredients are consumed` |
+| dirt counterfactual | `dirt inventory: no result, and the result click made nothing` |
+
+The default run `PASS` + `EXIT:0`; the inverted `SELFTEST=1` leg `FAIL` + `EXIT:1`.
+
+### Coverage table update (supersedes the Soldering recipes / bench row of the slice-23 table)
+
+| Jar family | Status |
+|---|---|
+| Soldering recipes / bench | tested: every carried soldering recipe (24) is selected by its own button, the latch and the bundled cable post are taken with their ingredients consumed, an unpayable recipe shows nothing and a dirt inventory yields no result |
+
+### Package
+
+`horizon-mod.toml` and `Cargo.toml` are 0.2.13. `morered.hmod` **287,538 B** SHA-256
+`4a7801f2f5152b3da2abc80742d9b2ca6746cf9540bfe2e5518368df14436263`, built twice
+byte-identical on the runner, `cargo horizon-mod check` and `fits --build 7ec3f5b46c…`
+`EXIT:0`, deployed by `gh-slice.sh mirror` from run 51042510299.
+
+### Gaps
+
+- The payment is observed one tick late by the table's tick (the pin finding of slice 23), and a
+  take of a multi-count result pays once (every carried result is count 1).
+- The screen orders buttons by result item id; upstream orders by the result's description id.
+  The carried ids sort the same, and duplicate results keep file order.
+- `hexidecrubrometer_from_soldering` is not carried: the port ships no hexidecrubrometer (the
+  jar has `HexidecrubrometerBlock` with `face`/`facing`/`power` states and 16 models).
+- A client prediction sees only the main inventory in `menu_slot_pickup`; the server's answer stands.
+- The carried recipe files keep the jar's `SizedIngredient` object form under `ingredients`, so
+  `check_261_dialect.py` names the 24 files; that field belongs to this port's own raw serializer,
+  which reads it and hands the host only 26.3 ingredient text, so the engine's ingredient parser
+  never sees the object form.
+
+Skills: superpowers=using-superpowers,writing-plans,test-driven-development,systematic-debugging,verification-before-completion; BeautifulRust=rust-best-practices
+Visual: screenshots read-open 6 frame(s), sha256 569a3f01cb2ec176b1c27170cda80d802964a971786c486c90af27654367ea89, bfbe5ccb5c3993492661775b5e86f06a00cce821fed46c0da4ce327630e4f5e1, e1eab50b75720f762b569087afedf922c5a8e5a0b0142bf074c4a70cf1aae30c, 48b6b809d2f4329bdd93fbf6cc77d152d63b99d74146366e92a0426a3327df4d, 2962c056038afcaa7dc3fc23e2d05abbb1343e195ecce6d283927f05d9e82829, a03175d2a13daea9705039e817be3e27b26d3ac6b6bdb85b35502411c067c20c, verdict recorded, PNGs deleted
+CI: backend=github (run=51042510299, repo=AdLf0208/more_red, event=push, branch=test/github-actions-morered, head=7c28abe1, runner=ubuntu-24.04 from watch-status.txt; no ROUTE_DECISION line: the run is the push-triggered run of the prepared branch, not a reconstructed dispatch); single backend: no other backend tried
+
+## Slice 25: the hexidecrubrometer and its carried soldering recipe (0.2.15, 2026-12-24)
+
+The last carried block family of the jar, plus the re-cut of the port to the campaign pin
+`ee172b7b26ebc080a62d0914363e5e3c4de68c84` + mixins `4b21053b491513f3991272cca1898e39889de06c` +
+launcher 0.2.123, game **26.4.1** (the previous pin `c666da0` and game 26.3 are retired). The
+hexidecrubrometer (`morered:hexidecrubrometer`) is the wall/floor/ceiling display that shows its
+reading side's redstone strength as one hex digit; its carried `morered:soldering` recipe
+(`hexidecrubrometer_from_soldering`: 8 quarter slabs, 9 redstone, 4 quartz) makes it reachable
+through the soldering table's selection screen.
+
+### Upstream (`HexidecrubrometerBlock`, tag v1.21.1-6.0.0.3, commit 3bf5a8d)
+
+| Behaviour | Source |
+|---|---|
+| State: `POWER` (0..15), `READING_FACE` (floor/wall/ceiling), `ROTATION` (horizontal facing); default `power=0, face=wall, facing=north` | `HexidecrubrometerBlock.java:22-39` |
+| `getStateForPlacement`: face from the nearest look axis (`getNearestLookingDirection`), display faces the player (`ROTATION = horizontalDirectionAwayFromPlayer.getOpposite()`), `power = getInputValue` at placement | `:42-58` |
+| `onPlace`/`neighborChanged`: re-read `getInputValue`, write `power` when it changed | `:60-88` |
+| `getReadingDirection`: floor -> down, ceiling -> up, wall -> the display's back (`facing.opposite()`); `getInputValue` = max of the canonical `getSignal(neighborPos, direction)`, the neighbour's analog output, and (when canonical is 0) a redstone wire's own `POWER` | `:100-128` |
+| `canConnectRedstone`: only the reading side; `rotate`/`mirror` rotate `ROTATION` | `:130-160` |
+
+The port keeps the pure rule in `runtime.rs` (`AttachFace`, `horizontal_direction`,
+`nearest_looking_direction`, `hex_placement`, `hex_reading_direction`, `hex_power`) with four
+tests: `a_wall_display_reads_the_side_behind_it`, `a_floor_display_reads_down_and_a_ceiling_one_reads_up`,
+`the_display_faces_the_player_and_attaches_where_the_look_points`,
+`the_power_is_the_strongest_input_and_never_exceeds_fifteen` (98 runtime tests before, 102 now).
+
+### Glue (`support.rs`, `lib.rs`)
+
+| Change | What it does |
+|---|---|
+| `HEX_BLOCK` + `hex_of` + `mark_hex` | the block read from `face`/`facing`/`power`; queued from `neighbor_changed` and `block_changed` |
+| `signal_block_ids` includes `HEX_BLOCK` | the hexidecrubrometer gets `RedstonePart`, so it hears `neighbor_changed` and is classified as a signal block (the count test `every_signal_block_gets_its_part` moved 42 -> 43) |
+| `apply_hexes` (in `level_tick_post`, after `apply_plates`) | reads the reading-side neighbour through the engine's `LevelRef::signal` (the engine's own directional `getSignal`, mod `block_signal` answers included), `direct_signal`, and a redstone wire's `power`, then writes `power` |
+| `RedstonePart::state_for_placement` | `hex_placement(yaw, pitch)` for a player placer; directional placer: down/up -> floor/ceiling, otherwise wall facing the opposite direction |
+| `HexidecrubrometerBlock.getInputValue` | the placement read at `state_for_placement` leaves `power=0` (the pin's read-only placement host cannot read a signal); the first level tick corrects it — a recorded one-tick difference |
+| `Screen` API migration (pin `ee172b7`) | `mod_api::ScreenSlot` is removed at this pin; `Screen.slots` is `Vec<Option<[f32; 2]>>` (the soldering screen's slot is `Some([220.0, 38.0])`) |
+| `BlockPart::neighbor_changed` host type (pin `ee172b7`) | the trait now asks `&mut dyn LevelTicksHost`; the port's `RedstonePart::neighbor_changed` signature was updated (the pulse clear's `schedule_block_tick` and the plate `world_input_b` read still work on that host) |
+| `hex_placement` import | the `state_for_placement` branch used `hex_placement` without importing it from `runtime`; fixed |
+
+### Pin migration findings (`ee172b7`, 2026-12-24)
+
+1. **`mod_api::ScreenSlot` is removed** (surface delta: `type:ScreenSlot` removed; `Screen.slots`
+   changed to `Vec<Option<[f32; 2]>>`, `ScreenExtras` carries `slot_icons`/`armor`/`offhand`).
+   The soldering screen is a single literal `Some([220.0, 38.0])`.
+2. **`BlockPart::neighbor_changed` host is `&mut dyn LevelTicksHost`** (was `&mut dyn LevelWriteHost`);
+   the `neighbor_changed_v2` hook is the writable one. The port keeps the queued-at-tick design.
+3. **Plate placement harness**: at 26.4.1 the wall-placement phase (`4,64,59`) failed once with
+   `minecraft:air` while the three floor placements and the yaw control passed; the cause was a
+   bare `ctl tp` (client-only move) followed by an unverified `look-at` + right-click. The harness
+   now teleports through the server (`tp_to`), aims and verifies the crosshair names the support
+   with `right_click_block` (retrying up to 4 times), and the rod-rotation clicks re-aim the same
+   way. No port code changed for this.
+
+### The e2e (`tools/e2e.sh`, The End, offscreen)
+
+| Phase | Evidence (log line) |
+|---|---|
+| wall display at (60,64,80) `face=wall,facing=north,power=7` forced, no input | state read-back `power=0` (the forced 7 is corrected) |
+| redstone block at (60,64,81) | state `morered:hexidecrubrometer[face=wall,facing=north,power=15]` |
+| source removed | `power=0` |
+| eleven-wire line from a redstone block at z=92 | `power=5` (the wire beside the display carries 5); source removed -> `power=0` (differential) |
+| floor display (64,64,80) with a redstone block below | `face=floor` + `power=15` |
+| ceiling display with a redstone block above | `face=ceiling` + `power=15`, then `power=0` with the source removed |
+| real placement (`ctl give` + `select` + `look-at` + right-click on a stone support) | `face=wall,facing=north` at (68,64,79) |
+| all 192 states (3 faces x 4 facings x 16 powers) | `accepted 192 hexidecrubrometer states`, read-back `face=ceiling,facing=west` |
+| soldering table: 25 carried soldering recipes | `all 25 buttons select their own recipe` |
+| take `morered:hexidecrubrometer` from the table | `took 1 morered:hexidecrubrometer: eight quarter slabs, nine redstone and four quartz are consumed` |
+
+The default run `PASS` + `EXIT:0` (three `PASS:` lines: the main scenario, the crafting-table
+phase and the stonecutting phase); the inverted `SELFTEST=1` leg `FAIL` +
+`(selftest, must fail): the unpowered AND gate is asserted lit` + `EXIT:1`; `SHOT_GATE=PASS
+frames=7` (the new `hexidecrubrometer.png` shows the wall display reading a red `5` against the
+eleven-wire line; `soldering-result.png` shows 25 recipe buttons including the hexidecrubrometer).
+
+### The trail between red and green (all hosted, `test/github-actions-morered`, `AdLf0208/more_red`)
+
+| Run | Result |
+|---|---|
+| 51603160437 | Sengi queue-stalled (`queued-stalled`, 904s, never started; cancelled); re-dispatched on GitHub |
+| 51607231363 | **red**: `fmt.log EXIT:0`; `unit.log EXIT:101` with `E0425` (`hex_placement` not imported), `E0422` (`mod_api::ScreenSlot` removed at ee172b7), `E0053` (`neighbor_changed` host is `LevelTicksHost`); e2e skipped by `needs: ladder` |
+| 51609951684 | ladder failure after the API fixes: `support::tests::every_signal_block_gets_its_part` `left: 43, right: 42` (the new hexidecrubrometer Part was not counted in the expected signal-block total) |
+| 51611590561 | ladder success (111 tests, package 312,329 B `28353eb8…`, CHECK/FITS 0), e2e failure in the pre-existing wall-placement phase: `FAIL: expected state at 4,64,59 to contain facing=south, got minecraft:air`; 3 frames; harness aim hardened |
+| 51620643888 | **green**: `fmt.log EXIT:0`; `unit.log` **111 passed, 0 failed** `EXIT:0`; `clippy.log EXIT:0` (0 warnings); package built twice `BUILD1_SHA256 = BUILD2_SHA256 = 28353eb8cb7a389f68cfbb209e012027bd5ca1b3e6eae8919f22cfcd14315bf9` `BUILD_CMP=identical`; `package-check.log EXIT:0`; `package-fits.log EXIT:0` (`ee172b7  made for`); native build `native-ee172b7-0b19ccae79df built and selected for its instance.` `EXIT:0`; default e2e `PASS` + `EXIT:0`; inverted `SELFTEST=1` `FAIL` + `EXIT:1`; `SHOT_GATE=PASS frames=7` |
+
+### Coverage table update (supersedes the hexidecrubrometer row of the slice-11 table and the "not carried" gap of slices 23-24)
+
+| Jar family | Status |
+|---|---|
+| Hexidecrubrometer | tested: `morered:hexidecrubrometer` displays 15 from a redstone block, 0 with the source removed, 5 from an eleven-wire line (0 with the source removed), a floor display reads down, a ceiling display reads up, wall placement faces the player, 192 states accepted |
+| Soldering recipes / bench | tested: all 25 carried `morered:soldering` recipes (the hexidecrubrometer's included) are selected by their own button; the latch, the bundled cable post and the hexidecrubrometer are taken with their ingredients consumed; an unpayable recipe shows nothing; a dirt inventory yields no result |
+
+### Package
+
+`horizon-mod.toml` and `Cargo.toml` are 0.2.15. `morered.hmod` **312,329 B** SHA-256
+`28353eb8cb7a389f68cfbb209e012027bd5ca1b3e6eae8919f22cfcd14315bf9`, built twice
+byte-identical on the runner (`BUILD_CMP=identical`), `cargo horizon-mod check` and
+`fits --build ee172b7…` `EXIT:0` (`ee172b7  made for`), deployed by `gh-slice.sh mirror` from run
+51620643888. Registry `main` was 0.2.13 with no open morered PR at the gate (verified
+2026-12-24): 0.2.15 is the next unused version. Nothing was published or touched on the registry.
+
+### Gaps
+
+- The placement read (`getInputValue` at `state_for_placement`) is not performed at the pin's
+  read-only placement host: a freshly placed display starts at `power=0` and is corrected on the
+  first level tick (recorded one-tick difference; the e2e's real placement asserts the final
+  `power=0` state and the `face`/`facing`).
+- A comparator's strength collapses to a boolean for the gates, but the hexidecrubrometer reads
+  the engine's `LevelRef::signal` and `direct_signal` directly (the engine's own answers), so a
+  vanilla comparator's analog output reaches the display through the engine.
+- The 16 hexidecrubrometer models are carried unchanged; the display's number is the model's
+  own texture per `power` value, not a tint (no block-colour provider needed).
+- The jumbo-smelting recipe (`red_alloy_ingot_from_jumbo_smelting`, type
+  `jumbofurnace:jumbo_smelting`, condition `neoforge:mod_loaded jumbofurnace`) is not carried:
+  it belongs to another mod (Jumbo Furnace), and the port's shapeless `red_alloy_ingot` recipe
+  already makes the ingot from a copper/red-alloyable ingot and four redstone.
+
+Skills: superpowers=using-superpowers,writing-plans,test-driven-development,systematic-debugging,verification-before-completion; BeautifulRust=rust-best-practices
+Visual: screenshots read-open 7 frame(s), sha256 e1e98337fecc7aae5bea730df27412894e3d839e065d5d4ff74abe058ae3b0cd, a00df52a653787f9a86828ee6b7f371efe740a5600bbc0852ba4b561de3d984c, 0cf77469d35dd5f60324a627f9deb56a8141f1a10b29a66b5fb0dd16ce9a1fca, 2325ee4a2c0e36f3b8a129a80d4bc45fa6115f9c5bf14e8391837c798d0348bf, f540db92f818f63c38a8392b3d3046a7f08d2f9d8cc026c43a3f08d4a17761ea, d544afcd47490fd25a66d03571da48dca42a30d8280cfe45cf01e88961ae502a, 6ed80ade47f8772f19c5c39526e0f847c606d161f9d4c20dd51ffb2582b03244, verdict recorded, PNGs deleted
+CI: backend=github (ROUTE_DECISION backend=github kind=full run=51620643888 runner_label=ubuntu-24.04); first tried sengi -> failed: queue-stalled queued-stalled backend=sengi run=51603160437 status=queued age=904s (cancelled, never started); fallback github

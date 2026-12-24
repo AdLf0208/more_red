@@ -1,0 +1,17 @@
+{
+  "key": {
+    "f": "#c:ingots/iron",
+    "r": "#morered:bundled_network_cables",
+    "s": "#c:rods/wooden"
+  },
+  "pattern": [
+    "rfs",
+    "frf",
+    "sfr"
+  ],
+  "result": {
+    "id": "morered:bundled_cable_spool",
+    "count": 1
+  },
+  "type": "minecraft:crafting_shaped"
+}
