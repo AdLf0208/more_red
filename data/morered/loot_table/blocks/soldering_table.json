@@ -1,0 +1,16 @@
+{
+  "pools": [
+    {
+      "condition": {
+        "type": "minecraft:survives_explosion"
+      },
+      "entries": [
+        {
+          "type": "minecraft:item",
+          "name": "morered:soldering_table"
+        }
+      ],
+      "rolls": 1
+    }
+  ]
+}

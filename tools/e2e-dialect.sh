@@ -3,7 +3,7 @@
 # crafts, and one converted loot table's block drops itself.
 #
 # A native `.hmod` cannot load on an unmodded game, so GAME must be a game the
-# launcher built with this port. `ports/tools/launcher-game.sh build <mod>`
+# launcher built with this port. `ports/tools/gh-slice.sh prepare (hosted) <mod>`
 # produces that build and `... env <mod>` exports GAME/CTL/RES. The script is the
 # same in every swept port: it derives the port from its own path and reads the
 # port's `tools/dialect-proof.json`.
@@ -21,8 +21,8 @@
 #    break/loot report that never works cannot pass;
 #  * SELFTEST=1 inverts the loot assertion (the run MUST exit non-zero).
 #
-#   eval "$(ports/tools/launcher-game.sh env <mod>)"
-#   ports/tools/launcher-game.sh run <mod>          # or BUILD_LOCAL=1 … for the slot
+#   eval "$(ports/tools/hosted workflow env (gh-slice.sh) <mod>)"
+#   ports/tools/gh-slice.sh (hosted) <mod>          # or BUILD_LOCAL=1 … for the slot
 #   SELFTEST=1 GAME=… tools/e2e-dialect.sh
 set -Eeuo pipefail
 export LC_ALL=C
@@ -48,7 +48,7 @@ exec > >(tee "$LOG") 2>&1
 command -v jq >/dev/null || { echo "missing jq" >&2; exit 1; }
 [ -n "$GAME" ] || {
     echo "GAME is required: the SDK package is built into a game by the launcher," >&2
-    echo "  ports/tools/launcher-game.sh build $MOD  then  eval \"\$(ports/tools/launcher-game.sh env $MOD)\"" >&2
+    echo "  ports/tools/gh-slice.sh prepare (hosted) $MOD  then  eval \"\$(ports/tools/hosted workflow env (gh-slice.sh) $MOD)\"" >&2
     exit 1
 }
 [ -x "$GAME" ] || { echo "missing horizon-client: $GAME" >&2; exit 1; }

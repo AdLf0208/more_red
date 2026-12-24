@@ -1,0 +1,25 @@
+{
+  "template": "minecraft:end_rod",
+  "properties": {
+    "hardness": 2.0,
+    "explosion_resistance": 5.0,
+    "light": 0,
+    "requires_tool": false,
+    "map_color": 25,
+    "sounds": "minecraft:stone"
+  },
+  "shapes": {
+    "property": "facing",
+    "values": {
+      "down": [[0.25, 0, 0.25, 0.75, 0.75, 0.75]],
+      "up": [[0.25, 0.25, 0.25, 0.75, 1, 0.75]],
+      "north": [[0.25, 0.25, 0, 0.75, 0.75, 0.75]],
+      "south": [[0.25, 0.25, 0.25, 0.75, 0.75, 1]],
+      "west": [[0, 0.25, 0.25, 0.75, 0.75, 0.75]],
+      "east": [[0.25, 0.25, 0.25, 1, 0.75, 0.75]]
+    }
+  },
+  "default_state": {
+    "facing": "down"
+  }
+}

@@ -1,0 +1,18 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "category": "redstone",
+  "key": {
+    "#": "minecraft:red_nether_bricks",
+    "b": "#c:rods/blaze",
+    "s": "#c:quarter_slabs/smooth_stone"
+  },
+  "pattern": [
+    "sss",
+    "#b#",
+    "#b#"
+  ],
+  "result": {
+    "count": 1,
+    "id": "morered:soldering_table"
+  }
+}

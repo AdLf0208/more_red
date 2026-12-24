@@ -14,6 +14,13 @@
 // (A sets, C resets, complementary output) and the pulse gate (a rising edge
 // on B emits for `PULSE_DURATION` ticks, then clears, and B staying high does
 // not hold it).
+//
+// The soldering table reads `morered:soldering` recipes against the player's
+// inventory: each ingredient accepts a set of item ids (a tag expanded by the
+// glue) at a count, and the first recipe the inventory can pay for is the one
+// the result slot shows.
+
+use std::collections::BTreeSet;
 
 /// The six faces, in Minecraft's `Direction` ordinal order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -310,21 +317,20 @@ pub fn pulse_update(stored_input_b: bool, new_input_b: bool, powered: bool) -> P
     }
 }
 
-/// The outcome of one tick of a pending pulse clear.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PulseTick {
-    /// The clear is still pending, with this many ticks left.
-    Waiting(u8),
-    /// The output clears now.
-    Cleared,
-}
+/// The block-tick delay a pulse gate schedules. Upstream clears
+/// `PULSE_DURATION` ticks after the edge, but its armed write happens in the
+/// neighbour callback while this port's happens at the level tick post, one
+/// phase later: scheduling one tick later keeps the powered window the two
+/// ticks `PULSE_DURATION` means.
+pub const PULSE_CLEAR_DELAY: i32 = PULSE_DURATION as i32 + 1;
 
-/// Advance a pending clear: `PULSE_DURATION` ticks after arming, it clears.
-pub fn pulse_tick(remaining: u8) -> PulseTick {
-    match remaining {
-        0 | 1 => PulseTick::Cleared,
-        left => PulseTick::Waiting(left - 1),
-    }
+/// The scheduled-tick delay a pulse gate's neighbour change asks for
+/// (`PulseGateBlock.neighborChanged`'s `level.scheduleTick(pos, this,
+/// PULSE_DURATION)`, staged as [`PULSE_CLEAR_DELAY`]): only a rising edge on B
+/// schedules the clear. A steady or falling input schedules nothing, so a
+/// stale tick can never cut a later pulse short.
+pub fn pulse_clear_delay(stored_input_b: bool, world_input_b: bool) -> Option<i32> {
+    (!stored_input_b && world_input_b).then_some(PULSE_CLEAR_DELAY)
 }
 
 /// The output rotation index for an already-known attachment and output face
@@ -479,6 +485,38 @@ pub fn placement_attached(clicked_face: Dir) -> Attached {
     Attached::NONE.with(clicked_face.opposite(), true)
 }
 
+/// `WireBlockItem.useOn`: the wire beside the clicked block gains the subwire
+/// on the face touching it (the clicked face's opposite), keeping its other
+/// subwires. `None` when that subwire is already attached: upstream then falls
+/// through to ordinary placement.
+pub fn with_added_subwire(existing: Attached, clicked_face: Dir) -> Option<Attached> {
+    let side = clicked_face.opposite();
+    if existing.get(side) {
+        None
+    } else {
+        Some(existing.with(side, true))
+    }
+}
+
+/// `AbstractWireBlock.destroyClickedSegment`: a click on one subwire clears exactly
+/// that subwire and keeps the others; `None` when no subwire is attached to that
+/// face (the click then destroys nothing). The empty wire block that remains is
+/// upstream's too: a later neighbour change removes it when no edge renders.
+///
+/// `face` is the face the digging packet names. Upstream's server clears the
+/// *opposite* face because More Red's own client sends the opposite of the subwire
+/// it raytraced (`MoreRed.onLeftClickBlock`: `destroySide = hitNormal.getOpposite()`).
+/// This port has no client half, and a Horizon client sends the face it aimed at,
+/// so the port clears the named face: the player's click does what the mod means.
+/// Recorded in `notes.md`.
+pub fn destroy_clicked_segment(attached: Attached, face: Dir) -> Option<Attached> {
+    if attached.get(face) {
+        Some(attached.with(face, false))
+    } else {
+        None
+    }
+}
+
 /// `AbstractWireBlock.updateShape`: a set subwire follows its neighbour's
 /// sturdiness. A clear subwire is never added here — only placement and the
 /// wire item add subwires.
@@ -506,6 +544,77 @@ pub fn perpendicular(face: Dir) -> [Dir; 4] {
         Dir::North | Dir::South => [Dir::Down, Dir::Up, Dir::West, Dir::East],
         Dir::West | Dir::East => [Dir::Down, Dir::Up, Dir::North, Dir::South],
     }
+}
+
+/// The twelve edges of a wire block, as the two perpendicular faces whose
+/// neighbouring wires meet there (`Edge` upstream, in its ordinal order: the
+/// four around down, the four around up, then the four around the horizontals).
+pub const EDGES: [(Dir, Dir); 12] = [
+    (Dir::Down, Dir::North),
+    (Dir::Down, Dir::South),
+    (Dir::Down, Dir::West),
+    (Dir::Down, Dir::East),
+    (Dir::Up, Dir::North),
+    (Dir::Up, Dir::South),
+    (Dir::Up, Dir::West),
+    (Dir::Up, Dir::East),
+    (Dir::North, Dir::West),
+    (Dir::North, Dir::East),
+    (Dir::South, Dir::West),
+    (Dir::South, Dir::East),
+];
+
+/// `AbstractWireBlock.addEmptyWireToAir`: whether the air in `air_dir` beside a
+/// placed wire is materialised as an empty wire block. It is when the placed
+/// wire has a subwire on a face perpendicular to that air and the diagonal
+/// block beyond the air is the same wire attached back toward it (both wires
+/// attach to one support block from different faces; the empty block renders
+/// the corner between them).
+pub fn materialises_empty_wire(
+    placed: Attached,
+    air_dir: Dir,
+    diagonal: impl Fn(Dir) -> Option<Attached>,
+) -> bool {
+    perpendicular(air_dir).into_iter().any(|face| {
+        placed.get(face) && diagonal(face).is_some_and(|wire| wire.get(air_dir.opposite()))
+    })
+}
+
+/// `AbstractWireBlock.neighborChanged`'s materialisation trigger: when a shape
+/// update reports that the neighbour in `changed` became air, a wire with a
+/// subwire perpendicular to that cell re-runs [`materialises_empty_wire`] for it
+/// (the diagonal read needs the world and stays in the glue).
+pub fn rematerialises_on_shape_update(
+    attached: Attached,
+    changed: Dir,
+    neighbour_is_air: bool,
+) -> bool {
+    if !neighbour_is_air {
+        return false;
+    }
+    let faces = perpendicular(changed);
+    faces.into_iter().any(|face| attached.get(face))
+}
+
+/// `Edge.shouldEdgeRender`: the edge between the faces `side_a` and `side_b`
+/// renders when the wire on `side_a` is attached to `side_b` and the wire on
+/// `side_b` is attached to `side_a`.
+fn edge_renders(
+    side_a: Dir,
+    side_b: Dir,
+    wire_a: Option<Attached>,
+    wire_b: Option<Attached>,
+) -> bool {
+    wire_a.is_some_and(|wire| wire.get(side_b)) && wire_b.is_some_and(|wire| wire.get(side_a))
+}
+
+/// `AbstractWireBlock.getEdgeFlags != 0`: whether an empty wire block still
+/// renders an edge (the wires beside it on two perpendicular faces meet
+/// through it). An empty wire with no rendered edge is removed upstream.
+pub fn empty_wire_kept(wire_at: impl Fn(Dir) -> Option<Attached>) -> bool {
+    EDGES
+        .into_iter()
+        .any(|(side_a, side_b)| edge_renders(side_a, side_b, wire_at(side_a), wire_at(side_b)))
 }
 
 /// The raw (doubled) power a source of signal `signal` gives the wire beside
@@ -1158,6 +1267,24 @@ pub fn post_signal(power: u8, attachment: Dir, kind: PostKind, face: Dir) -> i32
     }
 }
 
+/// The sixteen channel powers of a bundled cable post after one solve
+/// (`BundledCablePostBlockEntity.updatePower`): the neighbour supply already
+/// stepped down by its reader, then every linked post's own power stepped down
+/// once more, per channel. A post with no supply and no links is all zero.
+#[must_use]
+pub fn bundled_post_power(neighbour: ChannelPower, linked: &[ChannelPower]) -> ChannelPower {
+    let mut result = neighbour;
+    for peer in linked {
+        for channel in Channel::ALL {
+            let from_link = peer.get(channel).saturating_sub(1);
+            if from_link > result.get(channel) {
+                result.set(channel, from_link);
+            }
+        }
+    }
+    result
+}
+
 /// The default link range (`ServerConfig.max_wire_plinth_connection_range`).
 pub const POST_LINK_RANGE: f64 = 32.0;
 
@@ -1279,6 +1406,386 @@ pub fn spool_click(
     } else {
         SpoolClick::TooFar
     }
+}
+
+/// Segments in the sagging wire upstream interpolates between two posts
+/// (`SlackInterpolator.getInterpolatedDifferences`: 17 points).
+pub const SLACK_SEGMENTS: usize = 16;
+
+/// The points of the sagging wire between two post centres
+/// (`SlackInterpolator.getInterpolatedPoints`): a plain lerp horizontally and
+/// `lerp ^ ln(|dy| + 3)` vertically, so a level link is straight and a steep
+/// one hangs below the straight line.
+#[must_use]
+pub fn slack_points(lower: [f64; 3], upper: [f64; 3]) -> [[f64; 3]; SLACK_SEGMENTS + 1] {
+    let diff = [
+        upper[0] - lower[0],
+        upper[1] - lower[1],
+        upper[2] - lower[2],
+    ];
+    let exponent = (diff[1].abs() + 3.0).ln();
+    std::array::from_fn(|point| {
+        let lerp = point as f64 / SLACK_SEGMENTS as f64;
+        let y_lerp = lerp.powf(exponent);
+        [
+            lower[0] + lerp * diff[0],
+            lower[1] + y_lerp * diff[1],
+            lower[2] + lerp * diff[2],
+        ]
+    })
+}
+
+/// Where the segment `from`→`to` leaves `cell`, as a 0..=1 fraction: the
+/// raytrace may start there so it never hits the post it starts on
+/// (`SlackInterpolator`'s selection context excludes both posts). Answers 1
+/// when the segment stays inside.
+#[must_use]
+pub fn exit_fraction(from: [f64; 3], to: [f64; 3], cell: [i32; 3]) -> f64 {
+    let mut exit = 1.0_f64;
+    for axis in 0..3 {
+        let delta = to[axis] - from[axis];
+        if delta == 0.0 {
+            continue;
+        }
+        let bound = f64::from(cell[axis]) + if delta > 0.0 { 1.0 } else { 0.0 };
+        exit = exit.min((bound - from[axis]) / delta);
+    }
+    exit.clamp(0.0, 1.0)
+}
+
+/// Where the segment `from`→`to` enters `cell`: [`exit_fraction`] walked
+/// backwards.
+#[must_use]
+pub fn enter_fraction(from: [f64; 3], to: [f64; 3], cell: [i32; 3]) -> f64 {
+    1.0 - exit_fraction(to, from, cell)
+}
+
+/// Whether `point` lies in `cell` (the block containing it), with the level's
+/// floor for negative coordinates.
+#[must_use]
+pub fn in_cell(point: [f64; 3], cell: [i32; 3]) -> bool {
+    (0..3).all(|axis| point[axis].floor() == f64::from(cell[axis]))
+}
+
+/// What one made link costs the spool (`ItemStack.hurtAndBreak(1, …)`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SpoolWear {
+    /// The stack is not damageable: nothing happens.
+    Unchanged,
+    /// The stack takes this damage.
+    Damaged(u32),
+    /// The wear reached the maximum: the stack breaks.
+    Broken,
+}
+
+/// The wear of one link on a spool at `damage` with `max_damage`
+/// (`ItemStack.hurtAndBreak`): vanilla compares the *new* damage with the
+/// maximum, so the last point breaks the item.
+#[must_use]
+pub fn spool_wear(damage: u32, max_damage: u32) -> SpoolWear {
+    if max_damage == 0 {
+        return SpoolWear::Unchanged;
+    }
+    let next = damage.saturating_add(1);
+    if next >= max_damage {
+        SpoolWear::Broken
+    } else {
+        SpoolWear::Damaged(next)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The soldering table: matching a `morered:soldering` recipe against an inventory
+// ---------------------------------------------------------------------------
+
+/// One non-empty stack of a matching inventory, at a slot the glue names.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InventoryStack {
+    /// The slot's index in whatever numbering the glue uses.
+    pub slot: usize,
+    /// The item id (`morered:bundled_network_cable`).
+    pub item: String,
+    /// How many the slot holds (one or more).
+    pub count: u32,
+}
+
+/// One ingredient of a `morered:soldering` recipe: every item id it accepts
+/// (a tag expanded by the glue) and how many it needs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SolderingIngredient {
+    pub items: BTreeSet<String>,
+    pub count: u32,
+}
+
+/// One `morered:soldering` recipe, as the matching rule needs it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SolderingRecipe {
+    /// The result's item id.
+    pub result: String,
+    /// How many the recipe makes.
+    pub result_count: u32,
+    /// The ingredients, in file order.
+    pub ingredients: Vec<SolderingIngredient>,
+}
+
+/// One slot's share of a take: how many items to remove from it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SlotTake {
+    /// The slot, as the matched [`InventoryStack`] named it.
+    pub slot: usize,
+    /// How many to remove.
+    pub count: u32,
+}
+
+/// The slots' take to pay `recipe`, or None when they cannot.
+///
+/// One allocation decides both the check and the removal, so they always
+/// agree: upstream checks each ingredient against the whole inventory and
+/// then removes them one at a time, which can pass the check and fail the
+/// removal when two ingredients accept the same item. Slots are drained in
+/// ingredient order, and within one ingredient in slot order.
+#[must_use]
+pub fn consume_plan(recipe: &SolderingRecipe, stacks: &[InventoryStack]) -> Option<Vec<SlotTake>> {
+    let mut left: Vec<u32> = stacks.iter().map(|stack| stack.count).collect();
+    let mut plan: Vec<SlotTake> = Vec::new();
+    for ingredient in &recipe.ingredients {
+        let mut need = ingredient.count;
+        for (index, stack) in stacks.iter().enumerate() {
+            if need == 0 {
+                break;
+            }
+            if !ingredient.items.contains(&stack.item) {
+                continue;
+            }
+            let take = left[index].min(need);
+            if take == 0 {
+                continue;
+            }
+            left[index] -= take;
+            need -= take;
+            match plan.iter_mut().find(|entry| entry.slot == stack.slot) {
+                Some(entry) => entry.count += take,
+                None => plan.push(SlotTake {
+                    slot: stack.slot,
+                    count: take,
+                }),
+            }
+        }
+        if need > 0 {
+            return None;
+        }
+    }
+    Some(plan)
+}
+
+/// Whether the slots pay for `recipe` ([`consume_plan`] has a plan).
+#[must_use]
+pub fn can_assemble(recipe: &SolderingRecipe, stacks: &[InventoryStack]) -> bool {
+    consume_plan(recipe, stacks).is_some()
+}
+
+/// The first recipe, in file order, the slots pay for.
+#[must_use]
+pub fn first_available(recipes: &[SolderingRecipe], stacks: &[InventoryStack]) -> Option<usize> {
+    recipes
+        .iter()
+        .position(|recipe| can_assemble(recipe, stacks))
+}
+
+/// The first recipe the slots pay for whose result is `result`, with its take.
+#[must_use]
+pub fn plan_for_result(
+    recipes: &[SolderingRecipe],
+    stacks: &[InventoryStack],
+    result: &str,
+) -> Option<(usize, Vec<SlotTake>)> {
+    for (index, recipe) in recipes.iter().enumerate() {
+        if recipe.result != result {
+            continue;
+        }
+        if let Some(plan) = consume_plan(recipe, stacks) {
+            return Some((index, plan));
+        }
+    }
+    None
+}
+
+/// The first line of the soldering screen's list bytes; anything else decodes
+/// as no recipes.
+pub const SOLDERING_LIST_MAGIC: &str = "morered-soldering-v1";
+
+/// How many recipe buttons the soldering screen puts in one row.
+pub const SOLDERING_BUTTON_COLUMNS: usize = 4;
+/// The first button's top-left corner on the screen, GUI pixels.
+pub const SOLDERING_BUTTON_ORIGIN: [f32; 2] = [4.0, 17.0];
+/// One button's size: a 16-px item icon with a 3-px margin.
+pub const SOLDERING_BUTTON_SIZE: [f32; 2] = [22.0, 16.0];
+/// The step from one button to the next.
+pub const SOLDERING_BUTTON_STEP: [f32; 2] = [24.0, 18.0];
+
+/// Every recipe's index, ordered by result item id and then by the original
+/// index: the screen's list order.
+///
+/// Upstream sorts the soldering recipes by the result's description id
+/// (`ClientProxy.getAllSolderingRecipes`). An item id is the same order for
+/// this mod's items and is what the client's screen and the server's button
+/// can both compute, so a button's index names the same recipe on both sides.
+#[must_use]
+pub fn selection_order(recipes: &[SolderingRecipe]) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..recipes.len()).collect();
+    order.sort_by(|&left, &right| {
+        let by_result = recipes[left].result.cmp(&recipes[right].result);
+        by_result.then(left.cmp(&right))
+    });
+    order
+}
+
+/// The top-left and size of recipe button `index`, GUI pixels from the
+/// screen's top-left: four columns, filled top to bottom.
+#[must_use]
+pub fn soldering_button_rect(index: usize) -> [f32; 4] {
+    let column = index % SOLDERING_BUTTON_COLUMNS;
+    let row = index / SOLDERING_BUTTON_COLUMNS;
+    [
+        SOLDERING_BUTTON_ORIGIN[0] + column as f32 * SOLDERING_BUTTON_STEP[0],
+        SOLDERING_BUTTON_ORIGIN[1] + row as f32 * SOLDERING_BUTTON_STEP[1],
+        SOLDERING_BUTTON_SIZE[0],
+        SOLDERING_BUTTON_SIZE[1],
+    ]
+}
+
+/// The button at `at` (GUI pixels from the screen's top-left) among the
+/// `count` buttons the screen lists.
+#[must_use]
+pub fn soldering_button_at(at: [f32; 2], count: usize) -> Option<usize> {
+    (0..count).find(|&index| {
+        let [x, y, width, height] = soldering_button_rect(index);
+        at[0] >= x && at[0] < x + width && at[1] >= y && at[1] < y + height
+    })
+}
+
+/// The list bytes the soldering screen reads back: the magic line, then one
+/// result item id per line.
+#[must_use]
+pub fn encode_soldering_list(list: &[String]) -> Vec<u8> {
+    let mut text = String::from(SOLDERING_LIST_MAGIC);
+    text.push('\n');
+    for result in list {
+        text.push_str(result);
+        text.push('\n');
+    }
+    text.into_bytes()
+}
+
+/// The result ids [`encode_soldering_list`] wrote: empty for bytes of another
+/// format or no bytes at all; empty lines are skipped.
+#[must_use]
+pub fn decode_soldering_list(data: &[u8]) -> Vec<String> {
+    let Ok(text) = std::str::from_utf8(data) else {
+        return Vec::new();
+    };
+    let mut lines = text.lines();
+    if lines.next() != Some(SOLDERING_LIST_MAGIC) {
+        return Vec::new();
+    }
+    let mut list = Vec::new();
+    for line in lines {
+        if !line.is_empty() {
+            list.push(line.to_owned());
+        }
+    }
+    list
+}
+
+// ---------------------------------------------------------------------------
+// The hexidecrubrometer: a redstone input displayed as one hex digit
+// ---------------------------------------------------------------------------
+
+/// The three attachment faces of the hexidecrubrometer (`AttachFace`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum AttachFace {
+    Floor,
+    Wall,
+    Ceiling,
+}
+
+impl AttachFace {
+    pub const ALL: [AttachFace; 3] = [AttachFace::Floor, AttachFace::Wall, AttachFace::Ceiling];
+
+    /// The property spelling.
+    pub fn name(self) -> &'static str {
+        match self {
+            AttachFace::Floor => "floor",
+            AttachFace::Wall => "wall",
+            AttachFace::Ceiling => "ceiling",
+        }
+    }
+
+    /// The face a property value names.
+    pub fn from_name(name: &str) -> Option<AttachFace> {
+        AttachFace::ALL.into_iter().find(|face| face.name() == name)
+    }
+}
+
+/// The horizontal direction a yaw faces (`Direction.fromYRot`): yaw 0 is south,
+/// 90 west, 180 north and 270 east; a quarter-turn boundary rounds up.
+pub fn horizontal_direction(yaw: f32) -> Dir {
+    let quarter = ((yaw / 90.0 + 0.5).floor() as i32) & 3;
+    match quarter {
+        0 => Dir::South,
+        1 => Dir::West,
+        2 => Dir::North,
+        _ => Dir::East,
+    }
+}
+
+/// The nearest of the six axes to a view direction
+/// (`Entity.getNearestLookingDirection`): past 45 degrees of pitch the vertical
+/// axis wins, otherwise the horizontal facing. An exact 45-degree tie keeps the
+/// horizontal axis (a recorded tie rule).
+pub fn nearest_looking_direction(yaw: f32, pitch: f32) -> Dir {
+    let pitch = pitch.clamp(-90.0, 90.0).to_radians();
+    let (sin, cos) = (pitch.sin(), pitch.cos());
+    if sin > cos {
+        Dir::Down
+    } else if -sin > cos {
+        Dir::Up
+    } else {
+        horizontal_direction(yaw)
+    }
+}
+
+/// `HexidecrubrometerBlock.getStateForPlacement`: the attachment face follows
+/// the nearest look axis, and the display faces the player (`ROTATION` is the
+/// opposite of the horizontal look).
+pub fn hex_placement(yaw: f32, pitch: f32) -> (AttachFace, Dir) {
+    let face = match nearest_looking_direction(yaw, pitch) {
+        Dir::Down => AttachFace::Floor,
+        Dir::Up => AttachFace::Ceiling,
+        _ => AttachFace::Wall,
+    };
+    (face, horizontal_direction(yaw).opposite())
+}
+
+/// `HexidecrubrometerBlock.getReadingDirection`: the side the display reads its
+/// input from: down for a floor display, up for a ceiling one, and behind a
+/// wall display.
+pub fn hex_reading_direction(face: AttachFace, facing: Dir) -> Dir {
+    match face {
+        AttachFace::Ceiling => Dir::Up,
+        AttachFace::Floor => Dir::Down,
+        AttachFace::Wall => facing.opposite(),
+    }
+}
+
+/// `HexidecrubrometerBlock.getInputValue`: the strongest of the canonical
+/// signal, a comparator's analog output and a redstone wire's own power
+/// (upstream reads a wire's `POWER` when the canonical answer is 0, so a wire
+/// above the display counts), clamped to the 0..15 the display can show.
+pub fn hex_power(canonical: i32, analog: i32, wire: Option<u8>) -> u8 {
+    let wire = wire.map_or(0, i32::from);
+    let redstone = if canonical > 0 { canonical } else { wire };
+    redstone.max(analog).clamp(0, 15) as u8
 }
 
 #[cfg(test)]
@@ -1650,15 +2157,14 @@ mod tests {
     }
 
     #[test]
-    fn a_pulse_clears_two_ticks_after_it_arms() {
-        // Armed at tick 0 with PULSE_DURATION: tick 1 waits, tick 2 clears.
-        let PulseTick::Waiting(left) = pulse_tick(PULSE_DURATION) else {
-            panic!("the first tick after arming must not clear");
-        };
-        assert_eq!(left, 1);
-        assert_eq!(pulse_tick(left), PulseTick::Cleared);
-        // A stale or already-expired value still clears.
-        assert_eq!(pulse_tick(0), PulseTick::Cleared);
+    fn only_a_rising_edge_schedules_the_pulse_clear() {
+        // The clear is a block tick saved with the chunk now; scheduling it on
+        // anything but a rising edge would let a stale tick cut the next pulse.
+        assert_eq!(PULSE_CLEAR_DELAY, 3);
+        assert_eq!(pulse_clear_delay(false, true), Some(PULSE_CLEAR_DELAY));
+        assert_eq!(pulse_clear_delay(true, true), None);
+        assert_eq!(pulse_clear_delay(true, false), None);
+        assert_eq!(pulse_clear_delay(false, false), None);
     }
 
     #[test]
@@ -1706,6 +2212,118 @@ mod tests {
             retained(attached, Dir::South, false).bits(),
             [true, false, false, false, false, false]
         );
+    }
+
+    #[test]
+    fn the_wire_item_adds_the_subwire_toward_the_clicked_block() {
+        // `WireBlockItem.useOn`: a click on a sturdy face with the same wire
+        // item adds the subwire on the wire's face touching that block (the
+        // clicked face's opposite) and keeps every other subwire.
+        let floor = Attached::from_bits([true, false, false, false, false, false]);
+        assert_eq!(
+            with_added_subwire(floor, Dir::South).map(Attached::bits),
+            Some([true, false, true, false, false, false]),
+            "clicking a block north of the wire adds the wire's north subwire"
+        );
+        assert_eq!(
+            with_added_subwire(Attached::NONE, Dir::Up).map(Attached::bits),
+            Some([true, false, false, false, false, false]),
+            "clicking the floor under an empty wire adds down"
+        );
+        // The subwire is already there: nothing is added and the click falls
+        // through to ordinary placement.
+        assert_eq!(
+            with_added_subwire(
+                Attached::from_bits([true, false, true, false, false, false]),
+                Dir::South,
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn a_click_destroys_the_subwire_it_names_and_keeps_the_others() {
+        // `AbstractWireBlock.destroyClickedSegment`: a click on one subwire clears
+        // exactly that subwire and keeps the others (the block itself stays).
+        let wire = Attached::from_bits([true, false, true, false, false, true]);
+        assert_eq!(
+            destroy_clicked_segment(wire, Dir::East).map(Attached::bits),
+            Some([true, false, true, false, false, false]),
+            "a click on the east face clears east and keeps down and north"
+        );
+        // No subwire on that face: nothing is destroyed.
+        assert_eq!(destroy_clicked_segment(wire, Dir::West), None);
+        // The last subwire goes too; the empty wire block is what remains.
+        assert_eq!(
+            destroy_clicked_segment(Attached::NONE.with(Dir::Up, true), Dir::Up),
+            Some(Attached::NONE)
+        );
+    }
+
+    #[test]
+    fn a_placed_wire_materialises_an_empty_wire_only_at_a_corner_between_two_supports() {
+        // `AbstractWireBlock.setPlacedBy` -> `addEmptyWireToAir`: the air beside
+        // a placed wire becomes an empty wire only when the placed wire has a
+        // subwire perpendicular to that air and the diagonal block beyond the
+        // air is the same wire attached back toward the air.
+        let north = Attached::NONE.with(Dir::North, true);
+        let diagonal_down =
+            |face: Dir| (face == Dir::North).then_some(Attached::NONE.with(Dir::Down, true));
+        assert!(materialises_empty_wire(north, Dir::Up, diagonal_down));
+        // The diagonal wire attached to another face does not count.
+        let diagonal_up =
+            |face: Dir| (face == Dir::North).then_some(Attached::NONE.with(Dir::Up, true));
+        assert!(!materialises_empty_wire(north, Dir::Up, diagonal_up));
+        // A face parallel to the only subwire never materialises.
+        assert!(!materialises_empty_wire(north, Dir::North, diagonal_down));
+        // No perpendicular subwire on the placed wire: nothing to corner with.
+        assert!(!materialises_empty_wire(
+            Attached::NONE.with(Dir::Down, true),
+            Dir::Up,
+            diagonal_down
+        ));
+        // No diagonal wire at all.
+        assert!(!materialises_empty_wire(north, Dir::Up, |_| None));
+    }
+
+    #[test]
+    fn an_air_neighbour_rematerialises_only_a_wire_with_a_perpendicular_subwire() {
+        // `AbstractWireBlock.neighborChanged`: a wire beside a neighbour that
+        // became air re-runs `addEmptyWireToAir`; an empty wire has nothing to
+        // corner with, and the changed face itself is never the corner face.
+        let north = Attached::NONE.with(Dir::North, true);
+        assert!(rematerialises_on_shape_update(north, Dir::Up, true));
+        assert!(!rematerialises_on_shape_update(north, Dir::Up, false));
+        assert!(!rematerialises_on_shape_update(north, Dir::North, true));
+        assert!(!rematerialises_on_shape_update(
+            Attached::NONE,
+            Dir::Up,
+            true
+        ));
+    }
+
+    #[test]
+    fn an_empty_wire_is_kept_only_while_a_corner_edge_still_renders() {
+        // `AbstractWireBlock.getEdgeFlags`: edge (A, B) renders when the wire
+        // beside the empty block on A is attached to B and the wire on B is
+        // attached to A. An empty wire is removed when no edge renders.
+        let at = |face: Dir| match face {
+            Dir::Down => Some(Attached::NONE.with(Dir::North, true)),
+            Dir::North => Some(Attached::NONE.with(Dir::Down, true)),
+            _ => None,
+        };
+        assert!(empty_wire_kept(at));
+        // Either end gone drops the edge.
+        assert!(!empty_wire_kept(|face| match face {
+            Dir::Down => at(face),
+            _ => None,
+        }));
+        // Two wires, but attached on faces that do not meet.
+        assert!(!empty_wire_kept(|face| match face {
+            Dir::Down => Some(Attached::NONE.with(Dir::South, true)),
+            Dir::North => Some(Attached::NONE.with(Dir::North, true)),
+            _ => None,
+        }));
     }
 
     #[test]
@@ -2341,6 +2959,41 @@ mod tests {
     }
 
     #[test]
+    fn a_bundled_post_steps_each_channel_down_once_per_link() {
+        // `BundledCablePostBlockEntity.updatePower`: the neighbour table is
+        // already stepped down (`getStrongestNeighborPower`), and every remote
+        // connection costs one more unit on its own channel.
+        let none = ChannelPower::NONE;
+        assert_eq!(bundled_post_power(none, &[]), none);
+        let mut peer = ChannelPower::NONE;
+        peer.set(Channel::ALL[3], 28);
+        // A lone link carries 28 - 1.
+        assert_eq!(bundled_post_power(none, &[peer]).get(Channel::ALL[3]), 27);
+        // The strongest link wins.
+        let mut stronger = ChannelPower::NONE;
+        stronger.set(Channel::ALL[3], 30);
+        assert_eq!(
+            bundled_post_power(none, &[peer, stronger]).get(Channel::ALL[3]),
+            29
+        );
+        // A link never lowers a face supply: the relay's neighbour value is
+        // already stepped down and may be the strongest.
+        let mut neighbour = ChannelPower::NONE;
+        neighbour.set(Channel::ALL[3], 28);
+        assert_eq!(
+            bundled_post_power(neighbour, &[peer]).get(Channel::ALL[3]),
+            28
+        );
+        // Channels are independent.
+        assert_eq!(
+            bundled_post_power(neighbour, &[peer]).get(Channel::ALL[5]),
+            0
+        );
+        // Zero never underflows.
+        assert_eq!(bundled_post_power(none, &[none]), none);
+    }
+
+    #[test]
     fn a_post_emits_only_on_the_faces_it_connects() {
         // `getSignal`: the connectable set contains the caller's opposite, and
         // the hook's `face` is the travel direction, so a plain post answers
@@ -2564,6 +3217,52 @@ mod tests {
         );
     }
 
+    #[test]
+    fn the_slack_curve_is_straight_between_level_posts_and_sags_between_steep_ones() {
+        // `SlackInterpolator.getInterpolatedPoints`: 17 points, a plain lerp
+        // horizontally and `lerp ^ ln(|dy| + 3)` vertically.
+        let level = slack_points([0.5, 65.5, 0.5], [10.5, 65.5, 0.5]);
+        assert_eq!(level[0], [0.5, 65.5, 0.5]);
+        assert_eq!(level[SLACK_SEGMENTS], [10.5, 65.5, 0.5]);
+        assert!((level[8][0] - 5.5).abs() < 1e-12, "x is a plain lerp");
+        let mid_y = level[8][1];
+        assert!(
+            (mid_y - 65.5).abs() < 1e-12,
+            "a level link has no sag: {mid_y}"
+        );
+        let steep = slack_points([0.5, 64.5, 0.5], [0.5, 70.5, 0.5]);
+        let expected = 64.5 + 0.5_f64.powf(9.0_f64.ln()) * 6.0;
+        assert!((steep[8][1] - expected).abs() < 1e-12);
+        assert!(steep[8][1] < 66.0, "the steep wire sags: {}", steep[8][1]);
+    }
+
+    #[test]
+    fn a_wire_segment_starts_and_ends_at_the_posts_own_cells() {
+        // The raytrace must not hit the post it starts on (upstream's
+        // selection context excludes both posts): the first segment begins
+        // where it leaves the lower post's cell, the last ends where it
+        // enters the upper one.
+        let leaving = exit_fraction([0.5, 0.5, 0.5], [1.5, 0.5, 0.5], [0, 0, 0]);
+        assert!((leaving - 0.5).abs() < 1e-12);
+        let entering = enter_fraction([-0.5, 0.5, 0.5], [0.5, 0.5, 0.5], [0, 0, 0]);
+        assert!((entering - 0.5).abs() < 1e-12);
+        let inside = exit_fraction([0.6, 0.5, 0.5], [0.9, 0.5, 0.5], [0, 0, 0]);
+        assert_eq!(inside, 1.0, "a segment that stays inside is not trimmed");
+        assert!(in_cell([0.5, 0.5, 0.5], [0, 0, 0]));
+        assert!(!in_cell([1.5, 0.5, 0.5], [0, 0, 0]));
+        assert!(in_cell([-0.5, -0.5, -0.5], [-1, -1, -1]), "floor, not cast");
+    }
+
+    #[test]
+    fn a_spool_takes_one_damage_per_link_and_breaks_at_its_maximum() {
+        // `ItemStack.hurtAndBreak(1, …)` on a 64-point spool.
+        assert_eq!(spool_wear(0, 64), SpoolWear::Damaged(1));
+        assert_eq!(spool_wear(62, 64), SpoolWear::Damaged(63));
+        // Vanilla compares the *new* damage with the maximum: the last point breaks.
+        assert_eq!(spool_wear(63, 64), SpoolWear::Broken);
+        assert_eq!(spool_wear(0, 0), SpoolWear::Unchanged);
+    }
+
     /// The review finding: a post's adjacency had no per-post bound, so a saved peer list could
     /// grow without limit and every solve cloned and enqueued all of it.
     #[test]
@@ -2599,5 +3298,336 @@ mod tests {
         assert!(!in_chunk([16, 64, 0], [0, 0]));
         assert!(in_chunk([-1, 64, -1], [-1, -1]), "west and north");
         assert!(!in_chunk([-1, 64, 0], [0, 0]), "x and z are separate axes");
+    }
+
+    // ---- the soldering table: matching `morered:soldering` recipes ----------
+
+    fn soldering_ingredient(items: &[&str], count: u32) -> SolderingIngredient {
+        SolderingIngredient {
+            items: items.iter().map(|item| (*item).to_string()).collect(),
+            count,
+        }
+    }
+
+    fn bundled_post_recipe() -> SolderingRecipe {
+        SolderingRecipe {
+            result: "morered:bundled_cable_post".to_string(),
+            result_count: 1,
+            ingredients: vec![
+                soldering_ingredient(&["morered:bundled_network_cable"], 1),
+                soldering_ingredient(&["minecraft:iron_ingot"], 1),
+            ],
+        }
+    }
+
+    /// A sparse inventory: `(slot, item id, count)` per non-empty stack.
+    fn inventory(stacks: &[(usize, &str, u32)]) -> Vec<InventoryStack> {
+        let mut out = Vec::new();
+        for &(slot, item, count) in stacks {
+            out.push(InventoryStack {
+                slot,
+                item: item.to_string(),
+                count,
+            });
+        }
+        out
+    }
+
+    #[test]
+    fn a_soldering_recipe_needs_every_ingredient_at_its_count() {
+        let recipe = bundled_post_recipe();
+        let cable = inventory(&[(0, "morered:bundled_network_cable", 1)]);
+        let iron = inventory(&[(5, "minecraft:iron_ingot", 1)]);
+        let both = inventory(&[
+            (0, "morered:bundled_network_cable", 1),
+            (5, "minecraft:iron_ingot", 1),
+        ]);
+        assert!(can_assemble(&recipe, &both));
+        assert!(!can_assemble(&recipe, &cable));
+        assert!(!can_assemble(&recipe, &iron));
+        let dirt = inventory(&[(5, "minecraft:dirt", 64)]);
+        assert!(!can_assemble(&recipe, &dirt));
+    }
+
+    #[test]
+    fn an_ingredient_counts_its_items_across_slots() {
+        let recipe = SolderingRecipe {
+            result: "morered:and_gate".to_string(),
+            result_count: 1,
+            ingredients: vec![
+                soldering_ingredient(&["morered:stone_plate"], 1),
+                soldering_ingredient(&["minecraft:redstone"], 5),
+            ],
+        };
+        let spread = inventory(&[
+            (0, "minecraft:redstone", 2),
+            (1, "morered:stone_plate", 4),
+            (2, "minecraft:redstone", 3),
+        ]);
+        assert!(can_assemble(&recipe, &spread));
+        let mut short = inventory(&[(0, "minecraft:redstone", 4)]);
+        short.extend(inventory(&[(1, "morered:stone_plate", 4)]));
+        assert!(!can_assemble(&recipe, &short));
+    }
+
+    #[test]
+    fn a_tag_ingredient_accepts_every_member_it_lists() {
+        let items = &["minecraft:iron_ingot", "minecraft:copper_ingot"];
+        let ingredient = soldering_ingredient(items, 2);
+        let recipe = SolderingRecipe {
+            result: "morered:redwire_post".to_string(),
+            result_count: 1,
+            ingredients: vec![ingredient],
+        };
+        let copper = inventory(&[(0, "minecraft:copper_ingot", 2)]);
+        assert!(can_assemble(&recipe, &copper));
+        let mixed = inventory(&[
+            (0, "minecraft:iron_ingot", 1),
+            (3, "minecraft:copper_ingot", 1),
+        ]);
+        assert!(can_assemble(&recipe, &mixed));
+        let gold = inventory(&[(0, "minecraft:gold_ingot", 2)]);
+        assert!(!can_assemble(&recipe, &gold));
+    }
+
+    #[test]
+    fn an_ingredient_with_no_items_never_matches() {
+        let recipe = SolderingRecipe {
+            result: "morered:diode".to_string(),
+            result_count: 1,
+            ingredients: vec![soldering_ingredient(&[], 1)],
+        };
+        let redstone = inventory(&[(0, "minecraft:redstone", 64)]);
+        assert!(!can_assemble(&recipe, &redstone));
+    }
+
+    #[test]
+    fn the_first_recipe_the_inventory_pays_for_is_selected() {
+        let iron = SolderingRecipe {
+            result: "morered:iron_thing".to_string(),
+            result_count: 1,
+            ingredients: vec![soldering_ingredient(&["minecraft:iron_ingot"], 1)],
+        };
+        let cable = SolderingRecipe {
+            result: "morered:cable_thing".to_string(),
+            result_count: 1,
+            ingredients: vec![soldering_ingredient(&["morered:bundled_network_cable"], 1)],
+        };
+        let cable_only = inventory(&[(0, "morered:bundled_network_cable", 1)]);
+        let iron_first = [iron.clone(), cable.clone()];
+        let cable_first = [cable.clone(), iron.clone()];
+        assert_eq!(first_available(&iron_first, &cable_only), Some(1));
+        assert_eq!(first_available(&cable_first, &cable_only), Some(0));
+        let dirt = inventory(&[(0, "minecraft:dirt", 1)]);
+        assert_eq!(first_available(&cable_first, &dirt), None);
+    }
+
+    #[test]
+    fn an_item_two_ingredients_share_is_not_counted_twice() {
+        let recipe = SolderingRecipe {
+            result: "morered:shared".to_string(),
+            result_count: 1,
+            ingredients: vec![
+                soldering_ingredient(&["minecraft:gold_ingot"], 2),
+                soldering_ingredient(&["minecraft:gold_ingot"], 1),
+            ],
+        };
+        let two = inventory(&[(0, "minecraft:gold_ingot", 2)]);
+        assert_eq!(consume_plan(&recipe, &two), None);
+        let three = inventory(&[(0, "minecraft:gold_ingot", 3)]);
+        let plan = consume_plan(&recipe, &three);
+        assert_eq!(plan, Some(vec![SlotTake { slot: 0, count: 3 }]));
+    }
+
+    #[test]
+    fn the_take_plan_drains_slots_in_order_and_never_overdraws() {
+        let recipe = bundled_post_recipe();
+        let mixed = inventory(&[
+            (0, "morered:bundled_network_cable", 1),
+            (1, "minecraft:dirt", 64),
+            (2, "minecraft:iron_ingot", 3),
+        ]);
+        let plan = consume_plan(&recipe, &mixed);
+        let expected = vec![
+            SlotTake { slot: 0, count: 1 },
+            SlotTake { slot: 2, count: 1 },
+        ];
+        assert_eq!(plan, Some(expected));
+        let spread = inventory(&[
+            (0, "minecraft:iron_ingot", 1),
+            (2, "morered:bundled_network_cable", 1),
+            (3, "minecraft:iron_ingot", 1),
+        ]);
+        let plan = consume_plan(&recipe, &spread);
+        let expected = vec![
+            SlotTake { slot: 2, count: 1 },
+            SlotTake { slot: 0, count: 1 },
+        ];
+        assert_eq!(plan, Some(expected));
+        let cable = inventory(&[(0, "morered:bundled_network_cable", 1)]);
+        assert_eq!(consume_plan(&recipe, &cable), None);
+    }
+
+    #[test]
+    fn the_plan_for_a_taken_result_names_the_recipe_that_makes_it() {
+        let other = SolderingRecipe {
+            result: "morered:other".to_string(),
+            result_count: 1,
+            ingredients: vec![soldering_ingredient(&["minecraft:iron_ingot"], 1)],
+        };
+        let stacks = inventory(&[
+            (0, "morered:bundled_network_cable", 1),
+            (1, "minecraft:iron_ingot", 2),
+        ]);
+        let recipes = [other, bundled_post_recipe()];
+        let plan = plan_for_result(&recipes, &stacks, "morered:bundled_cable_post");
+        let (index, take) = plan.expect("the post recipe is paid for");
+        assert_eq!(index, 1);
+        let expected = vec![
+            SlotTake { slot: 0, count: 1 },
+            SlotTake { slot: 1, count: 1 },
+        ];
+        assert_eq!(take, expected);
+        assert_eq!(plan_for_result(&recipes, &stacks, "morered:missing"), None);
+    }
+
+    fn plain_recipe(result: &str) -> SolderingRecipe {
+        SolderingRecipe {
+            result: result.to_string(),
+            result_count: 1,
+            ingredients: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn the_selection_list_orders_every_recipe_by_result() {
+        let recipes = [
+            plain_recipe("morered:or_gate"),
+            plain_recipe("morered:diode"),
+            plain_recipe("morered:latch"),
+            plain_recipe("morered:diode"),
+        ];
+        assert_eq!(selection_order(&recipes), vec![1, 3, 2, 0]);
+        let mut seen = selection_order(&recipes);
+        seen.sort_unstable();
+        assert_eq!(seen, vec![0, 1, 2, 3]);
+        assert!(selection_order(&[]).is_empty());
+    }
+
+    #[test]
+    fn the_button_grid_fits_the_panel_without_overlap() {
+        assert_eq!(soldering_button_rect(0), [4.0, 17.0, 22.0, 16.0]);
+        assert_eq!(soldering_button_rect(4), [4.0, 35.0, 22.0, 16.0]);
+        assert_eq!(soldering_button_rect(5), [28.0, 35.0, 22.0, 16.0]);
+        for a in 0..32 {
+            let [x, y, w, h] = soldering_button_rect(a);
+            assert!(x >= 0.0 && y >= 0.0 && x + w <= 276.0 && y + h <= 166.0);
+            for b in (a + 1)..32 {
+                let [bx, by, bw, bh] = soldering_button_rect(b);
+                assert!(
+                    !(x < bx + bw && bx < x + w && y < by + bh && by < y + h),
+                    "{a} and {b} overlap"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_click_hits_the_button_under_it_and_nothing_else() {
+        for index in 0..24 {
+            let [x, y, w, h] = soldering_button_rect(index);
+            let centre = [x + w / 2.0, y + h / 2.0];
+            assert_eq!(soldering_button_at(centre, 24), Some(index));
+        }
+        assert_eq!(soldering_button_at([4.0, 17.0], 24), Some(0));
+        assert_eq!(soldering_button_at([26.0, 17.0], 24), None);
+        assert_eq!(soldering_button_at([4.0, 33.0], 24), None);
+        assert_eq!(soldering_button_at([4.0, 17.0], 0), None);
+    }
+
+    #[test]
+    fn the_recipe_list_round_trips_through_the_screens_bytes() {
+        let list = vec!["morered:latch".to_string(), "morered:and_gate".to_string()];
+        let bytes = encode_soldering_list(&list);
+        assert_eq!(decode_soldering_list(&bytes), list);
+        assert!(decode_soldering_list(&encode_soldering_list(&[])).is_empty());
+        assert!(decode_soldering_list(b"").is_empty());
+        assert!(decode_soldering_list(b"another-mod\nmorered:latch\n").is_empty());
+        let mixed = b"morered-soldering-v1\nmorered:latch\n\nmorered:or_gate\n";
+        assert_eq!(
+            decode_soldering_list(mixed),
+            vec!["morered:latch".to_string(), "morered:or_gate".to_string()]
+        );
+    }
+
+    #[test]
+    fn a_wall_display_reads_the_side_behind_it() {
+        assert_eq!(
+            hex_reading_direction(AttachFace::Wall, Dir::North),
+            Dir::South
+        );
+        assert_eq!(
+            hex_reading_direction(AttachFace::Wall, Dir::East),
+            Dir::West
+        );
+    }
+
+    #[test]
+    fn a_floor_display_reads_down_and_a_ceiling_one_reads_up() {
+        for facing in [Dir::North, Dir::East] {
+            assert_eq!(hex_reading_direction(AttachFace::Floor, facing), Dir::Down);
+            assert_eq!(hex_reading_direction(AttachFace::Ceiling, facing), Dir::Up);
+        }
+    }
+
+    #[test]
+    fn the_horizontal_facing_follows_vanillas_yaw_rounding() {
+        assert_eq!(horizontal_direction(0.0), Dir::South);
+        assert_eq!(horizontal_direction(44.0), Dir::South);
+        assert_eq!(horizontal_direction(89.0), Dir::West);
+        assert_eq!(horizontal_direction(90.0), Dir::West);
+        assert_eq!(horizontal_direction(180.0), Dir::North);
+        assert_eq!(horizontal_direction(270.0), Dir::East);
+        // The quarter-turn boundary rounds up, as `Direction.fromYRot` does.
+        assert_eq!(horizontal_direction(45.0), Dir::West);
+        assert_eq!(horizontal_direction(-45.0), Dir::South);
+    }
+
+    #[test]
+    fn the_nearest_look_axis_decides_the_attachment_with_horizontal_at_the_tie() {
+        assert_eq!(nearest_looking_direction(0.0, 0.0), Dir::South);
+        assert_eq!(nearest_looking_direction(0.0, 44.0), Dir::South);
+        assert_eq!(nearest_looking_direction(0.0, 46.0), Dir::Down);
+        assert_eq!(nearest_looking_direction(0.0, -46.0), Dir::Up);
+        // Exactly 45 degrees is a tie; the horizontal axis keeps it (recorded rule).
+        assert_eq!(nearest_looking_direction(0.0, 45.0), Dir::South);
+    }
+
+    #[test]
+    fn the_display_faces_the_player_and_attaches_where_the_look_points() {
+        // Looking down at the floor: floor display, facing back at the player.
+        assert_eq!(hex_placement(0.0, 60.0), (AttachFace::Floor, Dir::North));
+        // Looking up at the ceiling: ceiling display.
+        assert_eq!(
+            hex_placement(180.0, -60.0),
+            (AttachFace::Ceiling, Dir::South)
+        );
+        // A horizontal look: wall display facing the player.
+        assert_eq!(hex_placement(90.0, 0.0), (AttachFace::Wall, Dir::East));
+    }
+
+    #[test]
+    fn the_power_is_the_strongest_input_and_never_exceeds_fifteen() {
+        assert_eq!(hex_power(15, 0, None), 15);
+        // A wire's own power counts when the canonical read is 0 (the wire-above quirk).
+        assert_eq!(hex_power(0, 0, Some(5)), 5);
+        // A comparator's analog output outranks the canonical read.
+        assert_eq!(hex_power(9, 12, None), 12);
+        // A live canonical read ignores the wire.
+        assert_eq!(hex_power(9, 0, Some(5)), 9);
+        assert_eq!(hex_power(0, 0, None), 0);
+        // Clamped to what the display can show.
+        assert_eq!(hex_power(0, 23, Some(7)), 15);
+        assert_eq!(hex_power(-3, -1, None), 0);
     }
 }
